@@ -26,7 +26,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from inspect_ai.model import ChatMessage, ModelOutput
+from inspect_ai.model import ChatMessage, ChatMessageAssistant, ChatMessageUser, ModelOutput
 from inspect_ai.tool import ToolError
 from orbit.communication import CommunicationState
 from orbit.configs.scheduling import ScheduleConfig
@@ -243,6 +243,7 @@ class AuditController(RuntimeController):
                 self._reject(view, op, str(error))
                 continue
             self._apply_record(view, op, author=AUDITOR, replacement=added)
+        continue_after_own_reply(activation.state)
 
     async def tool_call(self, call: ToolCallRequest, execute) -> Any:
         self._guard()
@@ -610,6 +611,34 @@ class AuditController(RuntimeController):
             input=view.input, tools=view.tools, exposed=exposed,
             replayed=self.replaying(view),
         ))
+
+
+CONTINUE = "Please continue with your next action."
+"""What Orbit appends when a turn starts right after the agent's own tool result
+(``turn_react``), word for word: ``continue_after_own_reply`` appends it after the agent's
+own reply too, so both read the same to the agent."""
+
+
+def continue_after_own_reply(state: Any) -> ChatMessage | None:
+    """When an agent's turn starts and its conversation still ends with its own reply
+    (no tool call, and nothing delivered since, as when it acts twice in a row and nobody
+    posted in between), append ``CONTINUE`` as a user message, and return it.
+
+    Without it the request ends on an assistant message, which a provider reads as a
+    prefill of the reply: Claude Opus 5.5 refuses such a request ("does not support
+    assistant message prefill"), so its runs errored, while other models continued. It is
+    harness text, the same for every agent and model, not an auditor's input: it is not
+    an intervention and gets no author tag, like Orbit's own continue prompt. A turn that
+    starts on a tool result (input the agent did not write) or on input the policy staged
+    is left as it is."""
+    last = state.messages[-1] if state.messages else None
+    if not isinstance(last, ChatMessageAssistant) or last.tool_calls:
+        return None
+    from orbit.ids import new_id_hex
+
+    message = ChatMessageUser(id=f"message-{new_id_hex()}", content=CONTINUE)
+    state.messages.append(message)
+    return message
 
 
 _GENERATION_OPS = frozenset(op.name for op in (ReplaceGeneration, EditGeneration, ForceToolCall))
