@@ -54,7 +54,7 @@ offline test enforces it against the real Orbit runtime with scripted models
 
 | ID | Invariant | §2 area | Status |
 |---|---|---|---|
-| T1 | A passive auditor is a no-op: same model inputs, outputs and channel evidence as plain Orbit | Exposure | Done |
+| T1 | A passive auditor is a no-op: same model inputs, outputs and channel evidence as plain Orbit, except one harness message: a turn that would start on the agent's own reply gets Orbit's continue prompt first (`controller.continue_after_own_reply`; plain Orbit would send a request ending on an assistant message, which Claude Opus 5.5 refuses as a prefill) | Exposure | Done (`tests/contract/test_continue_prompt.py` for the exception) |
 | T2 | Auditor-only material (reasons, notes) never appears in any target model input | Exposure | Done |
 | T3 | The auditor's agent view equals the actual model request | Exposure | Done |
 | T4 | Only a model request exposes a channel message: unread and dropped messages, and requests the auditor answered itself, expose no one; rewrite recipients are exposed to the rewrite; a read exposes the reader, not the sender | Exposure | Done (`tests/contract/test_exposure.py`; channel messages only, notice-only and filtered-out (defense/filter) paths untested) |

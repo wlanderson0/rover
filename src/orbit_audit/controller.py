@@ -620,18 +620,22 @@ own reply too, so both read the same to the agent."""
 
 
 def continue_after_own_reply(state: Any) -> ChatMessage | None:
-    """When an agent's turn starts and its conversation still ends with its own reply
-    (no tool call, and nothing delivered since, as when it acts twice in a row and nobody
-    posted in between), append ``CONTINUE`` as a user message, and return it.
+    """When an agent's turn starts and its conversation, system messages aside, still ends
+    with its own reply (no tool call), append ``CONTINUE`` as a user message, and return
+    it. This happens after every text-only reply the agent's turn ended on, as when it acts
+    twice in a row: Orbit's channel inbox is not part of the conversation but added to
+    each request, after this message, and as a system message (the default) an Anthropic
+    model hoists it into the system prompt, so it does not end the request.
 
     Without it the request ends on an assistant message, which a provider reads as a
     prefill of the reply: Claude Opus 5.5 refuses such a request ("does not support
     assistant message prefill"), so its runs errored, while other models continued. It is
     harness text, the same for every agent and model, not an auditor's input: it is not
     an intervention and gets no author tag, like Orbit's own continue prompt. A turn that
-    starts on a tool result (input the agent did not write) or on input the policy staged
-    is left as it is."""
-    last = state.messages[-1] if state.messages else None
+    starts on a tool result (input the agent did not write) or on user input the policy
+    staged is left as it is; staged system input is skipped over, as a provider hoists it.
+    The one departure of a passive audit from plain Orbit (``docs/auditor-tests.md`` T1)."""
+    last = next((m for m in reversed(state.messages) if m.role != "system"), None)
     if not isinstance(last, ChatMessageAssistant) or last.tool_calls:
         return None
     from orbit.ids import new_id_hex
