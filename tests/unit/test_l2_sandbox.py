@@ -620,3 +620,18 @@ def test_the_macos_check_tries_homebrews_files_and_the_data_volume(tmp_path, mon
     (volume / _real(etc).lstrip("/")).mkdir(parents=True)
     monkeypatch.setattr(sandbox_, "MAC_DATA_VOLUME", str(volume))
     assert sandbox_._on_data_volume([etc, var]) == [Path(f"{volume}{_real(etc)}")]
+
+
+@pytest.mark.parametrize("directory", ["/usr/local/lib", "/opt/homebrew/lib", "/opt/local/lib",
+                                       "/usr/local/Homebrew/Library/x",
+                                       "/opt/homebrew/Library/Homebrew/vendor",
+                                       "/opt/homebrew/Cellar/k/1/libexec/etc",
+                                       "/opt/local/var/macports/lib", "/opt/local/etc/x"])
+def test_a_prefixs_shared_or_configuration_directory_is_never_added(directory):
+    """A library there would open every package's files, or configuration and data."""
+    assert sandbox_.library_paths([f"{directory}/libx.dylib"]) == ((), ())
+
+
+def test_a_kegs_own_lib_directory_is_added():
+    keg = "/opt/homebrew/Cellar/openssl@3/3.4.1/lib"
+    assert sandbox_.library_paths([f"{keg}/libssl.3.dylib"])[0] == (keg,)

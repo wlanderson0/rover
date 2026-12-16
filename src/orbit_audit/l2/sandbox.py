@@ -40,7 +40,7 @@ passes only when every property in ``PROPERTIES`` holds. ``python -m
 orbit_audit.l2.sandbox --check [--json]`` runs it (Cosmos spec 23's ``sandbox_check``):
 exit 0 and one line naming the kind when it passes, exit 1 and one line per failed
 property when it does not, exit 2 for arguments it cannot read. The macOS backend is new
-and is proven on each machine by that command (and by CI on ``macos-latest``).
+and is proven on each machine by that command (CI runs on Linux only).
 """
 
 from __future__ import annotations
@@ -89,11 +89,21 @@ whole of ``/usr``: ``/usr/local`` is Homebrew's prefix on Intel Macs, with its
 configuration and data (``MAC_CONFIG``); the libraries an interpreter loads from there
 are added one directory at a time (``mac_libraries``). ``/usr/sbin`` and ``/bin`` are not
 needed (the sandbox's ``PATH`` has ``/bin``, but nothing run there is allowed to start)."""
-MAC_CONFIG = ("/usr/local/etc", "/usr/local/var", "/opt/homebrew/etc", "/opt/homebrew/var")
-"""Homebrew's configuration and data on Intel and Apple silicon (service configurations
-that may hold credentials, database files, logs): a library directory never lies under
-one or holds one, so neither they nor the prefix itself (``/usr/local``,
-``/opt/homebrew``) become readable."""
+MAC_CONFIG = ("/usr/local/etc", "/usr/local/var", "/opt/homebrew/etc", "/opt/homebrew/var",
+              "/opt/local/etc", "/opt/local/var")
+"""Homebrew's configuration and data on Intel and Apple silicon, and MacPorts' (service
+configurations that may hold credentials, database files, logs): a library directory
+never lies under one or holds one, so neither they nor the prefix itself (``/usr/local``,
+``/opt/homebrew``, ``/opt/local``) become readable."""
+MAC_SHARED = ("/usr/local/lib", "/opt/homebrew/lib", "/opt/local/lib", "/usr/local/Homebrew",
+              "/opt/homebrew/Library")
+"""A prefix's shared directories, which hold every package's files (``node_modules``,
+other languages' packages) and not one library's: never added, and nothing under the
+last two (Homebrew's own code). Homebrew's ``opt/`` links resolve into a keg's own
+``lib/`` instead, which is what gets added."""
+MAC_NEVER_PART = ("etc", "var")
+"""A library directory with one of these among its parts (a keg's ``libexec/etc``) is
+never added: configuration and data, not libraries."""
 MAC_DATA_VOLUME = "/System/Volumes/Data"
 """Where the data volume is mounted: ``/Users``, ``/usr/local`` and the rest of what is not
 the system's are firmlinks into it. The check also tries its hidden files there."""
@@ -304,16 +314,22 @@ def library_paths(libraries: Sequence[str], keep_from: Sequence[str] = (),
     holding the checkout (its ``.env``) or one of ``keep_from`` (the run's own paths: the
     audit's ``l2/`` lies beside them), one anyone may write (``MAC_PRIVATE``), or
     Homebrew's configuration or data (``MAC_CONFIG``: never under one, nor holding one,
-    such as ``/usr/local`` itself)."""
+    such as ``/usr/local`` itself), a prefix's shared directory (``MAC_SHARED``), or one
+    with ``etc`` or ``var`` among its parts (``MAC_NEVER_PART``). The directories
+    ``inside`` (the interpreter's, already readable) are exempt from the last rule only."""
     from orbit_audit.l2.experiment import REPO
 
     home = _real(Path.home())
     held = [_real(REPO), *keep_from, *MAC_CONFIG]
 
     def safe(directory: str) -> bool:
+        parts = Path(directory).parts
+        parts = set(parts[3:] if parts[:3] == ("/", "private", "var") else parts)
         return not (_broad(directory) or any(_under(p, [directory]) for p in held)
                     or (_under(directory, [home]) and not _under(directory, inside))
-                    or _under(directory, [*MAC_PRIVATE, *MAC_CONFIG]))
+                    or _under(directory, [*MAC_PRIVATE, *MAC_CONFIG])
+                    or directory in MAC_SHARED or _under(directory, MAC_SHARED[3:])
+                    or (parts & set(MAC_NEVER_PART) and not _under(directory, inside)))
 
     kept = [p for p in libraries if safe(os.path.dirname(_real(p)))]
     directories = tuple(dict.fromkeys(os.path.dirname(_real(p)) for p in kept))
@@ -798,6 +814,12 @@ def check(sandbox: Sandbox | None = None, base: Path | None = None) -> Check:
 def _check(sandbox: Sandbox, base: Path) -> Check:
     from orbit_audit.l2.experiment import REPO
 
+    always: Sequence[str] = ()
+    if sandbox.kind == "sandbox-exec":  # before any canary is written: this can fail
+        try:
+            always = sandbox.always_reads()
+        except SandboxFailed as error:
+            return Check(sandbox.kind, {"starts": (False, str(error))})
     tag = secrets.token_hex(6)
     audit = base / "audit"
     source, figures, l2 = audit / "experiments" / "exp-1", audit / "figures", audit / "l2"
@@ -815,7 +837,6 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
     hidden += [p for p in (REPO / ".env", REPO / "pyproject.toml") if p.exists()]
     listed = [base, l2, home, REPO]
     if sandbox.kind == "sandbox-exec":  # bwrap binds the whole of /usr, /usr/local with it
-        always = sandbox.always_reads()
         hidden += [*_homebrew_files(always), *_on_data_volume(hidden)]
         listed += [*(Path(p) for p in ("/usr/local", *MAC_CONFIG) if os.path.isdir(p)),
                    *_on_data_volume(listed)]
