@@ -46,19 +46,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import functools
 import json
 import os
-import re
 import secrets
 import select
 import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -90,11 +88,13 @@ none of them reads a file or the network for the code."""
 SCRATCH_DIRS = ("home", "cache", "config", "data", "mpl")
 MAX_LINKS = 40
 """The most links followed to an interpreter (a loop of links ends there)."""
-DYLIB = re.compile(rb"(/[\x21-\x7e]+?\.dylib)\x00")
-"""An absolute path to a dynamic library, as a Mach-O load command holds it: a
-NUL-terminated string in the file."""
+MH_MAGIC, MH_MAGIC_64, FAT_MAGIC, FAT_MAGIC_64 = 0xFEEDFACE, 0xFEEDFACF, 0xCAFEBABE, 0xCAFEBABF
+LOAD_COMMANDS = (0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023)
+"""``LC_LOAD_DYLIB``, ``LC_LOAD_WEAK_DYLIB``, ``LC_REEXPORT_DYLIB``, ``LC_LAZY_LOAD_DYLIB``
+and ``LC_LOAD_UPWARD_DYLIB``: the commands that name a library to load."""
 MAX_LIBRARIES = 200
-"""The most libraries ``linked_libraries`` follows."""
+"""The most libraries outside the interpreter's directories ``linked_libraries``
+accepts; more is refused, not cut short."""
 ALT_SCRATCH = "/.l2-tmp"
 """bwrap's scratch when a path of the run lies under ``/tmp`` (e.g. an audit there): a
 scratch mounted on ``/tmp`` would hold that path's parents, and a write beside it would
@@ -201,62 +201,131 @@ def _under(path: str, roots: Sequence[str]) -> bool:
     return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
 
 
+def load_commands(data: bytes) -> list[str]:
+    """The libraries a Mach-O file loads, as its load commands name them
+    (``LOAD_COMMANDS``), in every architecture of a universal file. Not a Mach-O file, or
+    a damaged one: nothing."""
+    def thin(offset: int) -> list[str]:
+        if len(data) < offset + 28:
+            return []
+        magic = struct.unpack_from("<I", data, offset)[0]
+        if magic not in (MH_MAGIC, MH_MAGIC_64):
+            return []
+        ncmds, sizeofcmds = struct.unpack_from("<II", data, offset + 16)
+        at = offset + (32 if magic == MH_MAGIC_64 else 28)
+        end = min(at + sizeofcmds, len(data))
+        names = []
+        for _ in range(ncmds):
+            if at + 12 > end:
+                break
+            cmd, size, name = struct.unpack_from("<III", data, at)
+            if size < 8:
+                break
+            if cmd in LOAD_COMMANDS and name < size:
+                raw = data[at + name:at + size].split(b"\0", 1)[0]
+                names.append(os.fsdecode(raw))
+            at += size
+        return names
+
+    if len(data) >= 8 and struct.unpack_from(">I", data)[0] in (FAT_MAGIC, FAT_MAGIC_64):
+        magic, count = struct.unpack_from(">II", data)
+        wide = magic == FAT_MAGIC_64
+        names = []
+        for i in range(min(count, 32)):
+            entry = 8 + i * (32 if wide else 20)
+            if entry + (32 if wide else 20) > len(data):
+                break
+            offset = (struct.unpack_from(">Q", data, entry + 8)[0] if wide else
+                      struct.unpack_from(">I", data, entry + 8)[0])
+            names += thin(offset)
+        return list(dict.fromkeys(names))
+    return thin(0)
+
+
 def linked_libraries(files: Iterable[str], allowed: Sequence[str]) -> tuple[str, ...]:
-    """The dynamic libraries ``files`` load by absolute path, and those these load in turn,
-    that exist and lie outside ``allowed`` (where reached through a link, either side of it).
-    Read from the Mach-O load commands, the NUL-terminated paths in each file
-    (``DYLIB``), so no tool such as ``otool`` is needed; a path that only looks like one
-    adds at most a directory of real libraries."""
+    """The dynamic libraries ``files`` load by absolute path (``load_commands``), and
+    those these load in turn, that exist and lie outside ``allowed`` (where reached through
+    a link, either side of it). Libraries inside ``allowed`` are followed too (a Python
+    framework's own binary may load others), but not returned. A name dyld resolves
+    against the loader (``@rpath``, ``@loader_path``, ``@executable_path``) is skipped:
+    Homebrew names its libraries by absolute ``opt/`` paths. No tool such as ``otool``
+    is needed."""
     found: list[str] = []
     seen: set[str] = set()
     todo = list(files)
-    while todo and len(found) < MAX_LIBRARIES:
+    while todo:
         try:
             data = Path(todo.pop()).read_bytes()
         except OSError:
             continue
-        for match in DYLIB.findall(data):
-            library = os.fsdecode(match)
-            if library in seen:
+        for library in load_commands(data):
+            if library in seen or not library.startswith("/"):
                 continue
             seen.add(library)
-            if not os.path.isfile(library) or (
-                    _under(library, allowed) and _under(_real(library), allowed)):
-                continue
-            found.append(library)
+            if not os.path.isfile(library):
+                continue  # the system's, in the dyld shared cache
             todo.append(library)
+            if not (_under(library, allowed) and _under(_real(library), allowed)):
+                if len(found) >= MAX_LIBRARIES:
+                    raise SandboxFailed(f"refused: more than {MAX_LIBRARIES} libraries "
+                                        "outside the interpreter's directories")
+                found.append(library)
     return tuple(found)
 
 
-def library_paths(libraries: Sequence[str]) -> tuple[tuple[str, ...],
-                                                     tuple[tuple[str, str], ...]]:
+MAC_PRIVATE = ("/private/tmp", "/private/var/folders", "/Users/Shared")
+"""Places anyone may write: a library there would open a directory of other files."""
+
+
+def library_paths(libraries: Sequence[str], keep_from: Sequence[str] = (),
+                  inside: Sequence[str] = ()) -> tuple[tuple[str, ...],
+                                                        tuple[tuple[str, str], ...]]:
     """The directories ``libraries`` resolve into, and the links crossed on the way. A
-    library whose directory would show the home directory, the root or the checkout (its
-    ``.env``) is left out (its import then fails inside, as before), never allowed."""
+    directory is left out (the library's import then fails inside, as before), never
+    allowed, when it would show what the sandbox hides: the root, the home directory or
+    a directory under it (unless under one of ``inside``, the interpreter's), a directory
+    holding the checkout (its ``.env``) or one of ``keep_from`` (the run's own paths: the
+    audit's ``l2/`` lies beside them), or one anyone may write (``MAC_PRIVATE``)."""
     from orbit_audit.l2.experiment import REPO
 
-    checkout = _real(REPO)
-    kept = [p for p in libraries if not _broad(os.path.dirname(_real(p)))
-            and not _under(checkout, [os.path.dirname(_real(p))])]
+    home = _real(Path.home())
+    held = [_real(REPO), *keep_from]
+
+    def safe(directory: str) -> bool:
+        return not (_broad(directory) or any(_under(p, [directory]) for p in held)
+                    or (_under(directory, [home]) and not _under(directory, inside))
+                    or _under(directory, MAC_PRIVATE))
+
+    kept = [p for p in libraries if safe(os.path.dirname(_real(p)))]
     directories = tuple(dict.fromkeys(os.path.dirname(_real(p)) for p in kept))
     links = tuple(dict.fromkeys(link for p in kept for link in crossed(p)))
     return directories, links
 
 
-@functools.cache
-def mac_libraries() -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+def dynload() -> Path:
+    """The standard library's ``lib-dynload``: beside ``os.py`` in the base installation.
+    (Inside a virtualenv ``sysconfig``'s ``platstdlib`` is the virtualenv's ``lib``,
+    which has none.)"""
+    return Path(_real(os.__file__)).parent / "lib-dynload"
+
+
+def mac_libraries(keep_from: Sequence[str] = ()) -> tuple[tuple[str, ...],
+                                                          tuple[tuple[str, str], ...]]:
     """On macOS, the directories of the libraries the interpreter and its standard
-    library's extension modules (``lib-dynload``) load from outside the interpreter's
-    directories and the system's, and the links crossed to reach them; nothing elsewhere.
-    A Homebrew Python's ``_ssl`` loads ``/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib``:
-    without its directory, ``import ssl`` (and so ``inspect_ai``) fails inside with
-    errno 1. A uv-managed Python links OpenSSL in, and gets nothing here."""
+    library's extension modules (``dynload``) load from outside the interpreter's
+    directories and the system's, and the links crossed to reach them (``library_paths``
+    leaves out the unsafe ones, and those holding ``keep_from``); nothing elsewhere. A
+    Homebrew Python's ``_ssl`` loads ``/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib``:
+    without its directory, ``import ssl`` (and so ``inspect_ai``) fails inside with errno
+    1. A uv-managed Python links OpenSSL in, and gets nothing here. Read again for every
+    run (a few dozen small files), so an upgrade during an audit is seen."""
     if sys.platform != "darwin":
         return (), ()
     python, runtime = interpreter()
-    dynload = Path(sysconfig.get_path("platstdlib")) / "lib-dynload"
-    files = [_real(python), *(str(p) for p in sorted(dynload.glob("*.so")))]
-    return library_paths(linked_libraries(files, [*runtime, *MAC_READ]))
+    files = [_real(python), _real(sys.executable),
+             *(str(p) for p in sorted(dynload().glob("*.so")))]
+    return library_paths(linked_libraries(files, [*runtime, *MAC_READ]), keep_from,
+                         runtime)
 
 
 def _broad(path: str) -> bool:
@@ -284,7 +353,7 @@ def plan(cwd: Path, reads: Sequence[Path], write: Path,
         raise SandboxFailed(f"the write directory {target} does not exist")
     for path in (*resolved, target):
         _refuse_broad(path)
-    libraries, library_links = mac_libraries()
+    libraries, library_links = mac_libraries([_real(cwd), *resolved, target])
     return Plan(python=python, runtime=runtime, reads=resolved, write=target,
                 cwd=_real(cwd), extra=dict(extra or {}),
                 lists=tuple(dict.fromkeys(_real(p) for p in lists)), children=children,

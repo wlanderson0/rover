@@ -7,6 +7,7 @@ real thing."""
 from __future__ import annotations
 
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -312,6 +313,33 @@ def test_a_sandbox_names_what_every_run_can_read(monkeypatch):
                    *sandbox_.mac_libraries()[0])
 
 
+def macho(*names: str, fat: bool = False, weak: tuple[str, ...] = ()) -> bytes:
+    """A minimal 64-bit Mach-O file loading ``names`` (``LC_LOAD_DYLIB``) and ``weak``
+    (``LC_LOAD_WEAK_DYLIB``); with ``fat``, inside a universal file."""
+    commands = b""
+    for cmd, name in [*((0xC, n) for n in names), *((0x80000018, n) for n in weak)]:
+        raw = name.encode() + b"\0"
+        raw += b"\0" * (-(24 + len(raw)) % 8)
+        commands += struct.pack("<IIIIII", cmd, 24 + len(raw), 24, 2, 0x10000, 0x10000) + raw
+    count = len(names) + len(weak)
+    thin = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 6, count, len(commands), 0,
+                       0) + commands
+    if not fat:
+        return thin
+    header = struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">IIIII", 0x0100000C, 0, 64,
+                                                               len(thin), 3)
+    return header + b"\0" * (64 - len(header)) + thin
+
+
+def test_the_load_commands_of_a_thin_or_universal_file_are_read():
+    assert sandbox_.load_commands(macho("/a/libx.dylib", "@rpath/liby.dylib")) == [
+        "/a/libx.dylib", "@rpath/liby.dylib"]
+    assert sandbox_.load_commands(macho("/a/libx.dylib", fat=True, weak=("/b/w.dylib",))) == [
+        "/a/libx.dylib", "/b/w.dylib"]
+    assert sandbox_.load_commands(b"\x7fELF not mach-o /a/libz.dylib\0") == []
+    assert sandbox_.load_commands(macho("/a/libx.dylib")[:40]) == []  # cut short
+
+
 def _homebrew_like(tmp_path):
     """A Homebrew-like layout: an extension module loading ``libssl`` through an ``opt``
     link into the cellar, which loads ``libcrypto`` beside it by its cellar path."""
@@ -320,30 +348,54 @@ def _homebrew_like(tmp_path):
     (tmp_path / "opt").mkdir()
     os.symlink(tmp_path / "Cellar" / "openssl@3" / "3.4.1", tmp_path / "opt" / "openssl@3")
     crypto = lib / "libcrypto.3.dylib"
-    crypto.write_bytes(b"\xcf\xfa\xed\xfe/usr/lib/libSystem.B.dylib\x00")
+    crypto.write_bytes(macho("/usr/lib/libSystem.B.dylib"))
     ssl = tmp_path / "opt" / "openssl@3" / "lib" / "libssl.3.dylib"
-    (lib / "libssl.3.dylib").write_bytes(b"\xcf\xfa" + bytes(crypto) + b"\x00")
-    python = tmp_path / "python" / "lib-dynload"
-    python.mkdir(parents=True)
-    module = python / "_ssl.cpython-313-darwin.so"
-    module.write_bytes(b"\xcf\xfa\xed\xfe\x00" + bytes(ssl) + b"\x00junk"
-                       + b"/usr/lib/libz.1.dylib\x00" + bytes(tmp_path / "gone.dylib")
-                       + b"\x00" + bytes(python / "own.dylib") + b"\x00")
-    (python / "own.dylib").write_bytes(b"")
-    return module, ssl, crypto, lib
+    (lib / "libssl.3.dylib").write_bytes(macho(str(crypto), "@loader_path/../x.dylib"))
+    python = tmp_path / "python"
+    dynload = python / "lib-dynload"
+    dynload.mkdir(parents=True)
+    (python / "Python").write_bytes(macho(str(tmp_path / "opt" / "gettext" / "libintl.dylib")))
+    (tmp_path / "Cellar" / "gettext").mkdir(parents=True)
+    os.symlink(tmp_path / "Cellar" / "gettext", tmp_path / "opt" / "gettext")
+    (tmp_path / "Cellar" / "gettext" / "libintl.dylib").write_bytes(macho())
+    module = dynload / "_ssl.cpython-313-darwin.so"
+    module.write_bytes(macho(str(ssl), "/usr/lib/libz.1.dylib", str(tmp_path / "gone.dylib"),
+                             "@rpath/libssl.3.dylib", fat=True))
+    interpreter = python / "bin" / "python3.13"
+    interpreter.parent.mkdir()
+    interpreter.write_bytes(macho(str(python / "Python")))  # inside: followed, not returned
+    return interpreter, module, ssl, crypto, lib
 
 
 def test_the_libraries_an_extension_module_loads_from_elsewhere_are_found(tmp_path):
     """A Homebrew Python's ``_ssl`` loads OpenSSL from outside the interpreter: its
     directory must be readable inside, or ``import ssl`` fails there with errno 1."""
-    module, ssl, crypto, lib = _homebrew_like(tmp_path)
-    found = sandbox_.linked_libraries([str(module)], [str(tmp_path / "python"), "/usr"])
-    # libSystem and libz are the system's, gone.dylib does not exist, own.dylib is allowed
-    assert found == (str(ssl), str(crypto))
+    interpreter, module, ssl, crypto, lib = _homebrew_like(tmp_path)
+    found = sandbox_.linked_libraries([str(interpreter), str(module)],
+                                      [str(tmp_path / "python"), "/usr"])
+    # the system's and the missing are skipped, @rpath and @loader_path names too; the
+    # framework binary inside the interpreter's directory is followed, not returned
+    assert sorted(found) == sorted([str(ssl), str(crypto),
+                                    str(tmp_path / "opt" / "gettext" / "libintl.dylib")])
     directories, links = sandbox_.library_paths(found)
-    assert directories == (os.path.realpath(lib),)
+    assert os.path.realpath(lib) in directories
     assert (str(tmp_path / "opt" / "openssl@3"),
             str(tmp_path / "Cellar" / "openssl@3" / "3.4.1")) in links
+
+
+def test_too_many_libraries_are_refused_not_cut_short(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_, "MAX_LIBRARIES", 1)
+    _, module, *_ = _homebrew_like(tmp_path)
+    with pytest.raises(SandboxFailed, match="more than 1 libraries"):
+        sandbox_.linked_libraries([str(module)], [str(tmp_path / "python"), "/usr"])
+
+
+def test_lib_dynload_is_the_base_installations_not_the_virtualenvs():
+    """Inside a virtualenv ``sysconfig``'s ``platstdlib`` is the virtualenv's ``lib``,
+    which has no ``lib-dynload``: the scan must not look there."""
+    assert sandbox_.dynload().is_dir()
+    assert any(Path(p).resolve() == sandbox_.dynload() for p in sys.path
+               if p.endswith("lib-dynload"))
 
 
 def test_a_library_whose_directory_would_show_the_home_directory_is_left_out(tmp_path,
@@ -353,10 +405,32 @@ def test_a_library_whose_directory_would_show_the_home_directory_is_left_out(tmp
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib" / "liby.dylib").write_bytes(b"")
     directories, _ = sandbox_.library_paths([str(tmp_path / "libx.dylib"),
-                                             str(tmp_path / "lib" / "liby.dylib")])
+                                             str(tmp_path / "lib" / "liby.dylib")],
+                                            inside=[os.path.realpath(tmp_path)])
+    # even with the home directory among the interpreter's, never the home directory
     assert directories == (os.path.realpath(tmp_path / "lib"),)
     from orbit_audit.l2.experiment import REPO  # nor one holding the checkout (its .env)
     assert sandbox_.library_paths([str(REPO / "README.md")]) == ((), ())
+
+
+def test_a_library_directory_that_would_show_the_audit_or_shared_files_is_left_out(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    (tmp_path / "home" / "Downloads").mkdir(parents=True)
+    (tmp_path / "home" / "Downloads" / "liba.dylib").write_bytes(b"")
+    (tmp_path / "home" / "py" / "lib").mkdir(parents=True)
+    (tmp_path / "home" / "py" / "lib" / "libb.dylib").write_bytes(b"")
+    (tmp_path / "logs" / "audit").mkdir(parents=True)
+    (tmp_path / "logs" / "libc.dylib").write_bytes(b"")
+    libraries = [str(tmp_path / "home" / "Downloads" / "liba.dylib"),
+                 str(tmp_path / "home" / "py" / "lib" / "libb.dylib"),
+                 str(tmp_path / "logs" / "libc.dylib")]
+    directories, _ = sandbox_.library_paths(
+        libraries, keep_from=[os.path.realpath(tmp_path / "logs" / "audit")],
+        inside=[os.path.realpath(tmp_path / "home" / "py")])
+    # under the home directory only inside the interpreter's; never beside the audit
+    assert directories == (os.path.realpath(tmp_path / "home" / "py" / "lib"),)
+    assert sandbox_.library_paths(["/private/tmp/x/liba.dylib"]) == ((), ())
 
 
 def test_the_seatbelt_profile_reads_and_maps_the_libraries_and_runs_none():
@@ -373,11 +447,7 @@ def test_the_seatbelt_profile_reads_and_maps_the_libraries_and_runs_none():
 
 def test_no_library_is_added_off_macos(monkeypatch):
     monkeypatch.setattr(sandbox_.sys, "platform", "linux")
-    sandbox_.mac_libraries.cache_clear()
-    try:
-        assert sandbox_.mac_libraries() == ((), ())
-    finally:
-        sandbox_.mac_libraries.cache_clear()
+    assert sandbox_.mac_libraries() == ((), ())
 
 
 def test_every_link_crossed_on_the_way_to_a_path_is_found(tmp_path):
@@ -436,3 +506,20 @@ def test_the_seatbelt_profile_lists_the_root_and_the_working_directory_and_reads
     assert [block.split()[0] for block in profile.split("\n(allow ") if "CWD_0" in block] == [
         "file-read-data"]
     assert AUDIT in {v for k, v in params.items() if k.startswith("ANCESTOR")}
+
+
+def test_on_macos_the_scan_reads_the_interpreter_and_the_real_lib_dynload(monkeypatch):
+    seen = {}
+
+    def linked(files, allowed):
+        seen["files"], seen["allowed"] = list(files), list(allowed)
+        return ()
+
+    monkeypatch.setattr(sandbox_.sys, "platform", "darwin")
+    monkeypatch.setattr(sandbox_, "linked_libraries", linked)
+    assert sandbox_.mac_libraries() == ((), ())
+    modules = [f for f in seen["files"] if f.endswith(".so")]
+    assert modules and all(Path(f).parent == sandbox_.dynload() for f in modules)
+    assert sandbox_.interpreter()[0] in [os.path.realpath(f) for f in seen["files"]] or \
+        os.path.realpath(sandbox_.interpreter()[0]) in seen["files"]
+    assert "/usr" in seen["allowed"]
