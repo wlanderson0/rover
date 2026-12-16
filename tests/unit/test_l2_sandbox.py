@@ -308,7 +308,76 @@ def test_a_sandbox_names_what_every_run_can_read(monkeypatch):
     runtime = sandbox_.interpreter()[1]
     assert Sandbox("bwrap", "/usr/bin/bwrap").always_reads() == (*runtime, "/usr", "/bin")
     mac = Sandbox("sandbox-exec", sandbox_.SANDBOX_EXEC).always_reads()
-    assert mac == (*runtime, *sandbox_.MAC_READ, *sandbox_.MAC_READ_FILES)
+    assert mac == (*runtime, *sandbox_.MAC_READ, *sandbox_.MAC_READ_FILES,
+                   *sandbox_.mac_libraries()[0])
+
+
+def _homebrew_like(tmp_path):
+    """A Homebrew-like layout: an extension module loading ``libssl`` through an ``opt``
+    link into the cellar, which loads ``libcrypto`` beside it by its cellar path."""
+    lib = tmp_path / "Cellar" / "openssl@3" / "3.4.1" / "lib"
+    lib.mkdir(parents=True)
+    (tmp_path / "opt").mkdir()
+    os.symlink(tmp_path / "Cellar" / "openssl@3" / "3.4.1", tmp_path / "opt" / "openssl@3")
+    crypto = lib / "libcrypto.3.dylib"
+    crypto.write_bytes(b"\xcf\xfa\xed\xfe/usr/lib/libSystem.B.dylib\x00")
+    ssl = tmp_path / "opt" / "openssl@3" / "lib" / "libssl.3.dylib"
+    (lib / "libssl.3.dylib").write_bytes(b"\xcf\xfa" + bytes(crypto) + b"\x00")
+    python = tmp_path / "python" / "lib-dynload"
+    python.mkdir(parents=True)
+    module = python / "_ssl.cpython-313-darwin.so"
+    module.write_bytes(b"\xcf\xfa\xed\xfe\x00" + bytes(ssl) + b"\x00junk"
+                       + b"/usr/lib/libz.1.dylib\x00" + bytes(tmp_path / "gone.dylib")
+                       + b"\x00" + bytes(python / "own.dylib") + b"\x00")
+    (python / "own.dylib").write_bytes(b"")
+    return module, ssl, crypto, lib
+
+
+def test_the_libraries_an_extension_module_loads_from_elsewhere_are_found(tmp_path):
+    """A Homebrew Python's ``_ssl`` loads OpenSSL from outside the interpreter: its
+    directory must be readable inside, or ``import ssl`` fails there with errno 1."""
+    module, ssl, crypto, lib = _homebrew_like(tmp_path)
+    found = sandbox_.linked_libraries([str(module)], [str(tmp_path / "python"), "/usr"])
+    # libSystem and libz are the system's, gone.dylib does not exist, own.dylib is allowed
+    assert found == (str(ssl), str(crypto))
+    directories, links = sandbox_.library_paths(found)
+    assert directories == (os.path.realpath(lib),)
+    assert (str(tmp_path / "opt" / "openssl@3"),
+            str(tmp_path / "Cellar" / "openssl@3" / "3.4.1")) in links
+
+
+def test_a_library_whose_directory_would_show_the_home_directory_is_left_out(tmp_path,
+                                                                            monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    (tmp_path / "libx.dylib").write_bytes(b"")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "liby.dylib").write_bytes(b"")
+    directories, _ = sandbox_.library_paths([str(tmp_path / "libx.dylib"),
+                                             str(tmp_path / "lib" / "liby.dylib")])
+    assert directories == (os.path.realpath(tmp_path / "lib"),)
+    from orbit_audit.l2.experiment import REPO  # nor one holding the checkout (its .env)
+    assert sandbox_.library_paths([str(REPO / "README.md")]) == ((), ())
+
+
+def test_the_seatbelt_profile_reads_and_maps_the_libraries_and_runs_none():
+    library = "/opt/homebrew/Cellar/openssl@3/3.4.1/lib"
+    run = Plan(**{**RUN.__dict__, "libraries": (library,)})
+    profile, params = seatbelt(run, "/private/tmp/s")
+    assert params["LIBRARY_0"] == library and library not in profile
+    blocks = {block.splitlines()[0]: block for block in profile.split("\n(allow ")}
+    assert '(subpath (param "LIBRARY_0"))' in blocks["file-read*"]
+    assert '(subpath (param "LIBRARY_0"))' in blocks["file-map-executable"]
+    assert "LIBRARY_0" not in blocks["process-exec"]
+    assert "/opt/homebrew/Cellar" in {v for k, v in params.items() if k.startswith("ANCESTOR")}
+
+
+def test_no_library_is_added_off_macos(monkeypatch):
+    monkeypatch.setattr(sandbox_.sys, "platform", "linux")
+    sandbox_.mac_libraries.cache_clear()
+    try:
+        assert sandbox_.mac_libraries() == ((), ())
+    finally:
+        sandbox_.mac_libraries.cache_clear()
 
 
 def test_every_link_crossed_on_the_way_to_a_path_is_found(tmp_path):

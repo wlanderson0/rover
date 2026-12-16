@@ -148,6 +148,9 @@ def render(tools: Tools, why_no_conclusions: str | None = None) -> str:
     out = [f"# L2 audit report: {audit.out.name}", ""]
     status = how_it_ended(tools, why_no_conclusions)
     where = (f"Analysis only, on the runs in {audit.analysis}." if audit.analysis else
+             "No experiment ran." if not any(  # read unparsed: a damaged file still ran
+                 (s / "runs.jsonl").is_file() and (s / "runs.jsonl").stat().st_size
+                 for s in audit.experiments()) else
              "Experiments ran on " + ("the offline mock models." if audit.mock else
                                       "live models."))
     out += [f"Status: {status}. {where}", ""]

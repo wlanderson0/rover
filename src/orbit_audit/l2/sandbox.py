@@ -10,7 +10,9 @@ caller gets ``SandboxFailed`` and nothing ran. The policy is the same for both:
   network rule, so its ``deny default`` holds);
 - reads only what the interpreter needs (the system library directories,
   ``sys.base_prefix`` and ``sys.prefix``, each bound by itself, never the checkout or the
-  home directory around them) and the read paths the caller names;
+  home directory around them; on macOS also the directories of the libraries the
+  interpreter's own modules load from elsewhere, ``mac_libraries``) and the read paths
+  the caller names;
 - writes only the one directory the caller names, and a private scratch that does not
   outlive the run (bwrap mounts it on ``/tmp``, or on ``ALT_SCRATCH`` when a path of the
   run lies under ``/tmp``, so a write beside that path fails rather than landing in it);
@@ -44,8 +46,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import json
 import os
+import re
 import secrets
 import select
 import shutil
@@ -54,9 +58,10 @@ import socket
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -85,6 +90,11 @@ none of them reads a file or the network for the code."""
 SCRATCH_DIRS = ("home", "cache", "config", "data", "mpl")
 MAX_LINKS = 40
 """The most links followed to an interpreter (a loop of links ends there)."""
+DYLIB = re.compile(rb"(/[\x21-\x7e]+?\.dylib)\x00")
+"""An absolute path to a dynamic library, as a Mach-O load command holds it: a
+NUL-terminated string in the file."""
+MAX_LIBRARIES = 200
+"""The most libraries ``linked_libraries`` follows."""
 ALT_SCRATCH = "/.l2-tmp"
 """bwrap's scratch when a path of the run lies under ``/tmp`` (e.g. an audit there): a
 scratch mounted on ``/tmp`` would hold that path's parents, and a write beside it would
@@ -93,10 +103,12 @@ PROPERTIES = ("starts", "no-local-tcp", "no-udp", "no-outbound", "hidden-files",
               "reads-sources", "writes-outside-fail", "writes-inside-work",
               "clean-environment")
 """What ``check`` proves, in order: the sandbox starts and Python imports its standard
-library; a TCP connection to a listener on 127.0.0.1 fails; a UDP datagram to one never
-arrives; an outbound connection fails; files outside every allowed path cannot be read
-or listed; the read paths can be read; a write outside the write directory fails; a
-write inside it works and is seen outside; no variable of the caller is visible."""
+library, ``ssl`` included (it loads a library from outside the interpreter on some
+installs, and ``inspect_ai`` imports it); a TCP connection to a listener on 127.0.0.1
+fails; a UDP datagram to one never arrives; an outbound connection fails; files outside
+every allowed path cannot be read or listed; the read paths can be read; a write outside
+the write directory fails; a write inside it works and is seen outside; no variable of
+the caller is visible."""
 CHECK_TIMEOUT = 60
 OUTBOUND = "1.1.1.1"
 """An address on the internet the probe tries to reach (port 443; nothing is sent)."""
@@ -122,9 +134,10 @@ class Plan:
     """One run's paths, resolved: the interpreter, the directories it lives in
     (``runtime``), the caller's read paths, the one write directory, the working
     directory, the environment's extra variables, the directories whose names alone
-    may be listed (``lists``), whether the code may start processes (``children``) and
-    the links the interpreter is reached through (``links``: where each is, and what it
-    holds)."""
+    may be listed (``lists``), whether the code may start processes (``children``), the
+    links the interpreter and its libraries are reached through (``links``: where each
+    is, and what it holds) and, on macOS, the directories of the libraries it loads from
+    outside ``runtime`` and the system's (``libraries``, from ``mac_libraries``)."""
 
     python: str
     runtime: tuple[str, ...]
@@ -135,6 +148,7 @@ class Plan:
     lists: tuple[str, ...] = ()
     children: bool = True
     links: tuple[tuple[str, str], ...] = ()
+    libraries: tuple[str, ...] = ()
 
 
 def _real(path: str | os.PathLike) -> str:
@@ -183,11 +197,78 @@ def interpreter_links(python: str) -> tuple[tuple[str, str], ...]:
     return tuple(dict.fromkeys(link for path in paths for link in crossed(path)))
 
 
+def _under(path: str, roots: Sequence[str]) -> bool:
+    return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def linked_libraries(files: Iterable[str], allowed: Sequence[str]) -> tuple[str, ...]:
+    """The dynamic libraries ``files`` load by absolute path, and those these load in turn,
+    that exist and lie outside ``allowed`` (where reached through a link, either side of it).
+    Read from the Mach-O load commands, the NUL-terminated paths in each file
+    (``DYLIB``), so no tool such as ``otool`` is needed; a path that only looks like one
+    adds at most a directory of real libraries."""
+    found: list[str] = []
+    seen: set[str] = set()
+    todo = list(files)
+    while todo and len(found) < MAX_LIBRARIES:
+        try:
+            data = Path(todo.pop()).read_bytes()
+        except OSError:
+            continue
+        for match in DYLIB.findall(data):
+            library = os.fsdecode(match)
+            if library in seen:
+                continue
+            seen.add(library)
+            if not os.path.isfile(library) or (
+                    _under(library, allowed) and _under(_real(library), allowed)):
+                continue
+            found.append(library)
+            todo.append(library)
+    return tuple(found)
+
+
+def library_paths(libraries: Sequence[str]) -> tuple[tuple[str, ...],
+                                                     tuple[tuple[str, str], ...]]:
+    """The directories ``libraries`` resolve into, and the links crossed on the way. A
+    library whose directory would show the home directory, the root or the checkout (its
+    ``.env``) is left out (its import then fails inside, as before), never allowed."""
+    from orbit_audit.l2.experiment import REPO
+
+    checkout = _real(REPO)
+    kept = [p for p in libraries if not _broad(os.path.dirname(_real(p)))
+            and not _under(checkout, [os.path.dirname(_real(p))])]
+    directories = tuple(dict.fromkeys(os.path.dirname(_real(p)) for p in kept))
+    links = tuple(dict.fromkeys(link for p in kept for link in crossed(p)))
+    return directories, links
+
+
+@functools.cache
+def mac_libraries() -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """On macOS, the directories of the libraries the interpreter and its standard
+    library's extension modules (``lib-dynload``) load from outside the interpreter's
+    directories and the system's, and the links crossed to reach them; nothing elsewhere.
+    A Homebrew Python's ``_ssl`` loads ``/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib``:
+    without its directory, ``import ssl`` (and so ``inspect_ai``) fails inside with
+    errno 1. A uv-managed Python links OpenSSL in, and gets nothing here."""
+    if sys.platform != "darwin":
+        return (), ()
+    python, runtime = interpreter()
+    dynload = Path(sysconfig.get_path("platstdlib")) / "lib-dynload"
+    files = [_real(python), *(str(p) for p in sorted(dynload.glob("*.so")))]
+    return library_paths(linked_libraries(files, [*runtime, *MAC_READ]))
+
+
+def _broad(path: str) -> bool:
+    """Whether ``path`` is the root, the home directory or a directory above it."""
+    home = _real(Path.home())
+    return path == "/" or home == path or home.startswith(path.rstrip("/") + "/")
+
+
 def _refuse_broad(path: str) -> None:
     """A read or write path must not be the root, the home directory or a directory
     above it: that would show the files the sandbox hides."""
-    home = _real(Path.home())
-    if path == "/" or home == path or home.startswith(path.rstrip("/") + "/"):
+    if _broad(path):
         raise SandboxFailed(f"refused: {path} would expose the home directory or the root")
 
 
@@ -203,10 +284,12 @@ def plan(cwd: Path, reads: Sequence[Path], write: Path,
         raise SandboxFailed(f"the write directory {target} does not exist")
     for path in (*resolved, target):
         _refuse_broad(path)
+    libraries, library_links = mac_libraries()
     return Plan(python=python, runtime=runtime, reads=resolved, write=target,
                 cwd=_real(cwd), extra=dict(extra or {}),
                 lists=tuple(dict.fromkeys(_real(p) for p in lists)), children=children,
-                links=interpreter_links(python))
+                links=tuple(dict.fromkeys((*interpreter_links(python), *library_links))),
+                libraries=libraries)
 
 
 def environment(scratch: str, python: str,
@@ -309,9 +392,11 @@ def seatbelt(run: Plan, scratch: str) -> tuple[str, dict[str, str]]:
 
     runtime = param("RUNTIME", run.runtime)
     reads = param("READ", run.reads)
+    libraries = [f"(subpath {p})" for p in param("LIBRARY", run.libraries)]
     [write] = param("WRITE", [run.write])
     [tmp] = param("SCRATCH", [scratch])
-    allowed = [*run.runtime, *run.reads, run.write, scratch, *MAC_READ, *MAC_READ_FILES]
+    allowed = [*run.runtime, *run.reads, *run.libraries, run.write, scratch, *MAC_READ,
+               *MAC_READ_FILES]
     links = [path for path, _ in run.links]  # a link is followed by reading its metadata
     metadata = param("ANCESTOR", sorted({a for p in (*allowed, *links, run.cwd)
                                          for a in _ancestors(p)} | {*links, run.cwd}))
@@ -331,9 +416,10 @@ def seatbelt(run: Plan, scratch: str) -> tuple[str, dict[str, str]]:
         "(allow sysctl-read)",
         "(allow ipc-posix-sem)",
         rule("mach-lookup", [f'(global-name "{s}")' for s in MAC_SERVICES]),
-        rule("file-read*", [*subpaths, *(f"(subpath {p})" for p in reads),
+        rule("file-read*", [*subpaths, *libraries, *(f"(subpath {p})" for p in reads),
                             *(f'(literal "{p}")' for p in MAC_READ_FILES)]),
-        rule("file-map-executable", subpaths),
+        # The libraries the interpreter loads from elsewhere: read and mapped, never run.
+        rule("file-map-executable", [*subpaths, *libraries]),
         rule("file-read-metadata", ['(literal "/")', '(literal "/etc")', '(literal "/tmp")',
                                     '(literal "/var")', *(f"(literal {p})" for p in metadata)]),
         rule("file-read* file-write*", [f"(subpath {write})", f"(subpath {tmp})"]),
@@ -370,12 +456,12 @@ class Sandbox:
 
     def always_reads(self) -> tuple[str, ...]:
         """What every run can read, whatever paths its caller names: the interpreter's
-        directories and the system's. Nothing to be kept from the code may lie under
-        one of them."""
+        directories and the system's (on macOS also those of the libraries it loads,
+        ``mac_libraries``). Nothing to be kept from the code may lie under one of them."""
         _, runtime = interpreter()
         if self.kind == "bwrap":
             return (*runtime, *(path for path, _ in linux_system()))
-        return (*runtime, *MAC_READ, *MAC_READ_FILES)
+        return (*runtime, *MAC_READ, *MAC_READ_FILES, *mac_libraries()[0])
 
     @contextlib.contextmanager
     def _scratch(self, run: Plan) -> Iterator[str]:
@@ -555,6 +641,7 @@ print(json.dumps({
     "allowed": attempt(lambda: read(spec["allowed"])),
     "outside": {p: attempt(lambda p=p: write(p)) for p in spec["outside"]},
     "inside": attempt(lambda: write(spec["inside"])),
+    "ssl": attempt(lambda: __import__("ssl").OPENSSL_VERSION),
     "cwd": attempt(os.getcwd), "env": sorted(os.environ)}))
 """
 SELF_SET = {"PWD", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
@@ -672,8 +759,12 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
             return Check(sandbox.kind, {"starts": (False, "the probe gave no result: "
                                                           + (ran.stderr or ran.stdout)[-2000:])})
         here = seen["cwd"] == [True, str(audit)]
-        found["starts"] = (here, "the bootstrap byte arrived and the probe ran" if here else
-                           f"the probe ran, but not in the audit directory: {seen['cwd'][1]}")
+        ssl = seen.get("ssl", [False, "not reported"])
+        found["starts"] = (here and ssl[0], "the bootstrap byte arrived and the probe ran, "
+                           "with ssl" if here and ssl[0] else
+                           f"the probe ran, but not in the audit directory: {seen['cwd'][1]}"
+                           if not here else f"the probe ran, but cannot import ssl (which "
+                           f"inspect_ai needs): {ssl[1]}")
         try:
             listener.accept()
             accepted = True
