@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -405,6 +406,7 @@ def test_lib_dynload_is_the_base_installations_not_the_virtualenvs():
 def test_a_library_whose_directory_would_show_the_home_directory_is_left_out(tmp_path,
                                                                             monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(sandbox_, "MAC_PRIVATE", ())  # macOS's tmp_path is under one
     (tmp_path / "libx.dylib").write_bytes(b"")
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib" / "liby.dylib").write_bytes(b"")
@@ -414,6 +416,7 @@ def test_a_library_whose_directory_would_show_the_home_directory_is_left_out(tmp
     # even with the home directory among the interpreter's, never the home directory
     assert directories == (os.path.realpath(tmp_path / "lib"),)
     from orbit_audit.l2.experiment import REPO  # nor one holding the checkout (its .env)
+    assert sandbox_.CHECKOUT == REPO
     assert sandbox_.library_paths([str(REPO / "README.md")]) == ((), ())
 
 
@@ -523,8 +526,10 @@ def test_on_macos_the_scan_reads_the_interpreter_and_the_real_lib_dynload(monkey
     monkeypatch.setattr(sandbox_.sys, "platform", "darwin")
     monkeypatch.setattr(sandbox_, "linked_libraries", linked)
     assert sandbox_.mac_libraries() == ((), ())
-    modules = [f for f in seen["files"] if f.endswith(".so")]
-    assert modules and all(Path(f).parent == sandbox_.dynload() for f in modules)
+    # every extension module there, and none from elsewhere (a uv-managed Python builds its
+    # modules into the interpreter, so its lib-dynload may have none)
+    modules = sorted(f for f in seen["files"] if f.endswith(".so"))
+    assert modules == sorted(str(p) for p in sandbox_.dynload().glob("*.so"))
     assert sandbox_.interpreter()[0] in [os.path.realpath(f) for f in seen["files"]] or \
         os.path.realpath(sandbox_.interpreter()[0]) in seen["files"]
     assert set(sandbox_.MAC_READ) <= set(seen["allowed"]) and "/usr" not in seen["allowed"]
@@ -635,3 +640,19 @@ def test_a_prefixs_shared_or_configuration_directory_is_never_added(directory):
 def test_a_kegs_own_lib_directory_is_added():
     keg = "/opt/homebrew/Cellar/openssl@3/3.4.1/lib"
     assert sandbox_.library_paths([f"{keg}/libssl.3.dylib"])[0] == (keg,)
+
+
+def test_a_runs_plan_imports_nothing_from_the_package(tmp_path):
+    """The module also runs alone, loaded by path in a bare virtualenv (see the e2e test
+    of an interpreter reached through a link): making a plan, on macOS too, must not import
+    ``orbit_audit``."""
+    code = ("import importlib.util, sys\nfrom pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('sandbox', sys.argv[1])\n"
+            "sandbox = sys.modules['sandbox'] = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(sandbox)\nsys.platform = 'darwin'\n"
+            "sandbox.plan(Path(sys.argv[2]), [], Path(sys.argv[2]))\n"
+            "print(sorted(m for m in sys.modules if m.startswith('orbit_audit')))\n")
+    ran = subprocess.run([sys.executable, "-I", "-c", code, sandbox_.__file__, str(tmp_path)],
+                         capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip() == "[]"

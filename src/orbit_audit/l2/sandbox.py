@@ -300,6 +300,9 @@ def linked_libraries(files: Iterable[str], allowed: Sequence[str]) -> tuple[str,
     return tuple(found)
 
 
+CHECKOUT = Path(__file__).resolve().parents[3]
+"""The checkout (``experiment.REPO``), found from this file: a run's plan must not import
+the package, because the module also runs alone, loaded by path in a bare virtualenv."""
 MAC_PRIVATE = ("/private/tmp", "/private/var/folders", "/Users/Shared")
 """Places anyone may write: a library there would open a directory of other files."""
 
@@ -317,10 +320,8 @@ def library_paths(libraries: Sequence[str], keep_from: Sequence[str] = (),
     such as ``/usr/local`` itself), a prefix's shared directory (``MAC_SHARED``), or one
     with ``etc`` or ``var`` among its parts (``MAC_NEVER_PART``). The directories
     ``inside`` (the interpreter's, already readable) are exempt from the last rule only."""
-    from orbit_audit.l2.experiment import REPO
-
     home = _real(Path.home())
-    held = [_real(REPO), *keep_from, *MAC_CONFIG]
+    held = [_real(CHECKOUT), *keep_from, *MAC_CONFIG]
 
     def safe(directory: str) -> bool:
         parts = Path(directory).parts
