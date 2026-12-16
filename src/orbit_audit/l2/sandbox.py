@@ -10,9 +10,10 @@ caller gets ``SandboxFailed`` and nothing ran. The policy is the same for both:
   network rule, so its ``deny default`` holds);
 - reads only what the interpreter needs (the system library directories,
   ``sys.base_prefix`` and ``sys.prefix``, each bound by itself, never the checkout or the
-  home directory around them; on macOS also the directories of the libraries the
-  interpreter's own modules load from elsewhere, ``mac_libraries``) and the read paths
-  the caller names;
+  home directory around them; on macOS the system's directories are named one by one,
+  ``MAC_READ``, so never ``/usr/local``, Homebrew's prefix on Intel Macs, and the
+  directories of the libraries the interpreter's own modules load from elsewhere are
+  added, ``mac_libraries``) and the read paths the caller names;
 - writes only the one directory the caller names, and a private scratch that does not
   outlive the run (bwrap mounts it on ``/tmp``, or on ``ALT_SCRATCH`` when a path of the
   run lies under ``/tmp``, so a write beside that path fails rather than landing in it);
@@ -76,10 +77,26 @@ stays a link)."""
 LINUX_ETC = ("/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/fonts",
              "/etc/localtime")
 """The minimum of ``/etc``: the dynamic linker's files, fonts and the time zone."""
-MAC_READ = ("/usr", "/System", "/Library", "/private/var/db/dyld",
-            "/private/var/db/timezone")
-"""What a macOS interpreter reads besides itself: system libraries and frameworks, the
-dyld shared cache and the time zone data."""
+MAC_READ = ("/usr/lib", "/usr/libexec", "/usr/share", "/usr/bin", "/System", "/Library",
+            "/private/var/db/dyld", "/private/var/db/timezone")
+"""What a macOS interpreter reads besides itself: ``/usr/lib`` (``dyld`` and the system's
+libraries, most of them in the shared cache), ``/usr/libexec`` (Rosetta's runtime, for an
+Intel interpreter on Apple silicon), ``/usr/share`` (locale, ICU and terminfo data; the
+time zones are a link into ``/private/var/db/timezone``), ``/usr/bin`` (the tools on the
+sandbox's ``PATH``, for the scenario check's processes), the system's frameworks
+(``/System``, ``/Library``), the dyld shared cache and the time zone data. Never the
+whole of ``/usr``: ``/usr/local`` is Homebrew's prefix on Intel Macs, with its
+configuration and data (``MAC_CONFIG``); the libraries an interpreter loads from there
+are added one directory at a time (``mac_libraries``). ``/usr/sbin`` and ``/bin`` are not
+needed (the sandbox's ``PATH`` has ``/bin``, but nothing run there is allowed to start)."""
+MAC_CONFIG = ("/usr/local/etc", "/usr/local/var", "/opt/homebrew/etc", "/opt/homebrew/var")
+"""Homebrew's configuration and data on Intel and Apple silicon (service configurations
+that may hold credentials, database files, logs): a library directory never lies under
+one or holds one, so neither they nor the prefix itself (``/usr/local``,
+``/opt/homebrew``) become readable."""
+MAC_DATA_VOLUME = "/System/Volumes/Data"
+"""Where the data volume is mounted: ``/Users``, ``/usr/local`` and the rest of what is not
+the system's are firmlinks into it. The check also tries its hidden files there."""
 MAC_READ_FILES = ("/private/etc/localtime", "/dev/urandom", "/dev/random", "/dev/zero")
 MAC_SERVICES = ("com.apple.system.opendirectoryd.libinfo", "com.apple.system.logger",
                 "com.apple.logd", "com.apple.system.notification_center")
@@ -285,16 +302,18 @@ def library_paths(libraries: Sequence[str], keep_from: Sequence[str] = (),
     allowed, when it would show what the sandbox hides: the root, the home directory or
     a directory under it (unless under one of ``inside``, the interpreter's), a directory
     holding the checkout (its ``.env``) or one of ``keep_from`` (the run's own paths: the
-    audit's ``l2/`` lies beside them), or one anyone may write (``MAC_PRIVATE``)."""
+    audit's ``l2/`` lies beside them), one anyone may write (``MAC_PRIVATE``), or
+    Homebrew's configuration or data (``MAC_CONFIG``: never under one, nor holding one,
+    such as ``/usr/local`` itself)."""
     from orbit_audit.l2.experiment import REPO
 
     home = _real(Path.home())
-    held = [_real(REPO), *keep_from]
+    held = [_real(REPO), *keep_from, *MAC_CONFIG]
 
     def safe(directory: str) -> bool:
         return not (_broad(directory) or any(_under(p, [directory]) for p in held)
                     or (_under(directory, [home]) and not _under(directory, inside))
-                    or _under(directory, MAC_PRIVATE))
+                    or _under(directory, [*MAC_PRIVATE, *MAC_CONFIG]))
 
     kept = [p for p in libraries if safe(os.path.dirname(_real(p)))]
     directories = tuple(dict.fromkeys(os.path.dirname(_real(p)) for p in kept))
@@ -317,7 +336,10 @@ def mac_libraries(keep_from: Sequence[str] = ()) -> tuple[tuple[str, ...],
     leaves out the unsafe ones, and those holding ``keep_from``); nothing elsewhere. A
     Homebrew Python's ``_ssl`` loads ``/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib``:
     without its directory, ``import ssl`` (and so ``inspect_ai``) fails inside with errno
-    1. A uv-managed Python links OpenSSL in, and gets nothing here. Read again for every
+    1. On an Intel Mac the same library is ``/usr/local/opt/openssl@3/lib/libssl.3.dylib``:
+    ``MAC_READ`` does not hold ``/usr/local``, so its cellar directory is added here, and
+    ``/usr/local`` and the ``opt`` link are only crossed (their metadata, never a listing).
+    A uv-managed Python links OpenSSL in, and gets nothing here. Read again for every
     run (a few dozen small files), so an upgrade during an audit is seen."""
     if sys.platform != "darwin":
         return (), ()
@@ -792,6 +814,11 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
         hidden.append(home_canary)
     hidden += [p for p in (REPO / ".env", REPO / "pyproject.toml") if p.exists()]
     listed = [base, l2, home, REPO]
+    if sandbox.kind == "sandbox-exec":  # bwrap binds the whole of /usr, /usr/local with it
+        always = sandbox.always_reads()
+        hidden += [*_homebrew_files(always), *_on_data_volume(hidden)]
+        listed += [*(Path(p) for p in ("/usr/local", *MAC_CONFIG) if os.path.isdir(p)),
+                   *_on_data_volume(listed)]
     outside = [base / f"outside-{tag}", audit / f"outside-{tag}", source / f"outside-{tag}"]
     if os.access(home, os.W_OK):
         outside.append(home / f".l2-sandbox-write-{tag}")
@@ -875,6 +902,45 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
     found["clean-environment"] = (not leaked, f"visible: {leaked}" if leaked else
                                   "no variable of the caller")
     return Check(sandbox.kind, found)
+
+
+def _homebrew_files(always: Sequence[str], limit: int = 200) -> list[Path]:
+    """For each of Homebrew's configuration and data directories here (``MAC_CONFIG``), the
+    first regular file the user can read in it, outside what every run reads: what the
+    check tries to read inside. At most ``limit`` entries of each are looked at; nothing
+    is written there."""
+    found = []
+    for root in MAC_CONFIG:
+        folders, seen = [root], 0
+        while folders and seen < limit:
+            try:
+                with os.scandir(folders.pop(0)) as entries:
+                    entries = sorted(entries, key=lambda e: e.name)
+            except OSError:
+                continue
+            hit = None
+            for entry in entries:
+                seen += 1
+                with contextlib.suppress(OSError):
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.path)
+                    elif (entry.is_file(follow_symlinks=False)
+                          and os.access(entry.path, os.R_OK)
+                          and not _under(_real(entry.path), always)):
+                        hit = Path(entry.path)
+                        break
+            if hit is not None:
+                found.append(hit)
+                break
+    return found
+
+
+def _on_data_volume(paths: Sequence[Path]) -> list[Path]:
+    """The same paths reached through the data volume (``MAC_DATA_VOLUME``), where they
+    exist there: ``/System`` is readable inside, so the check proves that this other way
+    in to the home directory, the checkout or ``/usr/local`` stays shut."""
+    return [alias for p in paths
+            if os.path.exists(alias := Path(MAC_DATA_VOLUME + _real(p)))]
 
 
 def _visible_names(allowed: Sequence[Path | str]) -> dict[str, set[str]]:

@@ -21,6 +21,7 @@ from orbit_audit.l2.sandbox import (
     Plan,
     Sandbox,
     SandboxFailed,
+    _real,
     bwrap_args,
     environment,
     sandbox_exec_args,
@@ -367,12 +368,14 @@ def _homebrew_like(tmp_path):
     return interpreter, module, ssl, crypto, lib
 
 
-def test_the_libraries_an_extension_module_loads_from_elsewhere_are_found(tmp_path):
+def test_the_libraries_an_extension_module_loads_from_elsewhere_are_found(tmp_path,
+                                                                        monkeypatch):
     """A Homebrew Python's ``_ssl`` loads OpenSSL from outside the interpreter: its
     directory must be readable inside, or ``import ssl`` fails there with errno 1."""
+    monkeypatch.setattr(sandbox_, "MAC_PRIVATE", ())  # tmp_path is there on macOS
     interpreter, module, ssl, crypto, lib = _homebrew_like(tmp_path)
     found = sandbox_.linked_libraries([str(interpreter), str(module)],
-                                      [str(tmp_path / "python"), "/usr"])
+                                      [str(tmp_path / "python"), *sandbox_.MAC_READ])
     # the system's and the missing are skipped, @rpath and @loader_path names too; the
     # framework binary inside the interpreter's directory is followed, not returned
     assert sorted(found) == sorted([str(ssl), str(crypto),
@@ -387,7 +390,8 @@ def test_too_many_libraries_are_refused_not_cut_short(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_, "MAX_LIBRARIES", 1)
     _, module, *_ = _homebrew_like(tmp_path)
     with pytest.raises(SandboxFailed, match="more than 1 libraries"):
-        sandbox_.linked_libraries([str(module)], [str(tmp_path / "python"), "/usr"])
+        sandbox_.linked_libraries([str(module)], [str(tmp_path / "python"),
+                                                  *sandbox_.MAC_READ])
 
 
 def test_lib_dynload_is_the_base_installations_not_the_virtualenvs():
@@ -415,6 +419,7 @@ def test_a_library_whose_directory_would_show_the_home_directory_is_left_out(tmp
 
 def test_a_library_directory_that_would_show_the_audit_or_shared_files_is_left_out(
         tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_, "MAC_PRIVATE", ("/private/tmp",))  # not tmp_path's, on macOS
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
     (tmp_path / "home" / "Downloads").mkdir(parents=True)
     (tmp_path / "home" / "Downloads" / "liba.dylib").write_bytes(b"")
@@ -522,4 +527,96 @@ def test_on_macos_the_scan_reads_the_interpreter_and_the_real_lib_dynload(monkey
     assert modules and all(Path(f).parent == sandbox_.dynload() for f in modules)
     assert sandbox_.interpreter()[0] in [os.path.realpath(f) for f in seen["files"]] or \
         os.path.realpath(sandbox_.interpreter()[0]) in seen["files"]
-    assert "/usr" in seen["allowed"]
+    assert set(sandbox_.MAC_READ) <= set(seen["allowed"]) and "/usr" not in seen["allowed"]
+
+
+def test_the_seatbelt_profile_never_grants_usr_or_usr_local_whole():
+    """``/usr/local`` is Homebrew's prefix on Intel Macs, with its ``etc/`` (configurations
+    that may hold credentials) and ``var/`` (databases, logs): only named system
+    directories under ``/usr`` are readable, and ``/usr`` and ``/usr/local`` only as
+    ancestors (metadata)."""
+    assert not any(sandbox_._under(path, [p]) for p in sandbox_.MAC_READ
+                   for path in ("/usr", "/usr/local", *sandbox_.MAC_CONFIG, "/opt/homebrew"))
+    assert {"/usr/lib", "/usr/share"} <= set(sandbox_.MAC_READ)
+    profile, params = seatbelt(RUN, "/private/tmp/s")
+    for granted in ('(subpath "/usr")', '(subpath "/usr/local")', '(literal "/usr/local")'):
+        assert granted not in profile
+    assert "/usr" in {v for k, v in params.items() if k.startswith("ANCESTOR")}
+    system = [*sandbox_.MAC_READ, *sandbox_.MAC_READ_FILES]
+    assert not any(sandbox_._under("/usr/local/etc/my.cnf", [p]) for p in system)
+
+
+def _intel_homebrew_like(tmp_path):
+    """An Intel Homebrew layout under ``tmp_path`` standing in for ``/usr/local``: the
+    interpreter in the cellar, ``_ssl`` loading OpenSSL through ``opt/``, and ``etc/``
+    and ``var/`` beside them."""
+    prefix = tmp_path / "usr" / "local"
+    lib = prefix / "Cellar" / "openssl@3" / "3.4.1" / "lib"
+    lib.mkdir(parents=True)
+    (prefix / "opt").mkdir()
+    os.symlink("../Cellar/openssl@3/3.4.1", prefix / "opt" / "openssl@3")
+    (lib / "libcrypto.3.dylib").write_bytes(macho("/usr/lib/libSystem.B.dylib"))
+    (lib / "libssl.3.dylib").write_bytes(macho(str(lib / "libcrypto.3.dylib")))
+    for data in ("etc", "var"):
+        (prefix / data).mkdir()
+        (prefix / data / "secret.conf").write_text("password=canary\n")
+    python = prefix / "Cellar" / "python@3.13" / "3.13.1" / "Frameworks" / "Python.framework"
+    dynload = python / "lib" / "python3.13" / "lib-dynload"
+    dynload.mkdir(parents=True)
+    module = dynload / "_ssl.cpython-313-darwin.so"
+    module.write_bytes(macho(str(prefix / "opt" / "openssl@3" / "lib" / "libssl.3.dylib")))
+    return prefix, python, module, lib
+
+
+def test_an_intel_homebrew_pythons_openssl_directory_is_added_and_nothing_else(tmp_path,
+                                                                              monkeypatch):
+    """With ``/usr`` no longer readable whole, the OpenSSL that an Intel Homebrew Python's
+    ``_ssl`` loads from ``/usr/local`` is found and its cellar directory added; the
+    prefix, its ``opt/`` link and the directories above are only crossed."""
+    monkeypatch.setattr(sandbox_, "MAC_PRIVATE", ())  # tmp_path is there on macOS
+    prefix, python, module, lib = _intel_homebrew_like(tmp_path)
+    found = sandbox_.linked_libraries([str(module)], [_real(python), *sandbox_.MAC_READ])
+    assert sorted(found) == sorted([str(prefix / "opt" / "openssl@3" / "lib" /
+                                        "libssl.3.dylib"), str(lib / "libcrypto.3.dylib")])
+    directories, links = sandbox_.library_paths(found, inside=[_real(python)])
+    assert directories == (_real(lib),)
+    assert [path for path, _ in links] == [str(prefix / "opt" / "openssl@3")]
+    run = Plan(**{**RUN.__dict__, "libraries": directories,
+                  "links": (*RUN.links, *links)})
+    profile, params = seatbelt(run, "/private/tmp/s")
+    readable = {v for k, v in params.items() if not k.startswith(("ANCESTOR", "CWD"))}
+    assert readable >= {_real(lib)}
+    assert not any(sandbox_._under(str(prefix / d / "secret.conf"), list(readable))
+                   for d in ("etc", "var"))
+    ancestors = {v for k, v in params.items() if k.startswith("ANCESTOR")}
+    assert {_real(prefix), str(prefix / "opt" / "openssl@3")} <= ancestors
+    assert _real(prefix) not in readable
+
+
+def test_a_library_directory_never_shows_homebrews_configuration_or_data(monkeypatch):
+    """A library found in ``/usr/local`` itself or under its ``etc/`` or ``var/`` (or
+    Apple silicon's ``/opt/homebrew``) leaves its directory out."""
+    found = {"/usr/local/libz.dylib", "/usr/local/etc/openssl@3/libx.dylib",
+             "/usr/local/var/lib/liby.dylib", "/opt/homebrew/libw.dylib",
+             "/usr/local/Cellar/openssl@3/3.4.1/lib/libssl.3.dylib"}
+    monkeypatch.setattr(sandbox_, "_real", lambda path: os.fspath(path))
+    directories, _ = sandbox_.library_paths(sorted(found))
+    assert directories == ("/usr/local/Cellar/openssl@3/3.4.1/lib",)
+
+
+def test_the_macos_check_tries_homebrews_files_and_the_data_volume(tmp_path, monkeypatch):
+    """The check reads nothing it is not given: it picks a file the user can read in each
+    of Homebrew's configuration and data directories, outside what every run reads, and
+    names the same paths again through the data volume where they exist there."""
+    etc, var = tmp_path / "etc", tmp_path / "var"
+    (etc / "sub").mkdir(parents=True)
+    (etc / "sub" / "my.cnf").write_text("password=canary\n")
+    (var / "lib").mkdir(parents=True)
+    (var / "lib" / "always.db").write_text("")
+    monkeypatch.setattr(sandbox_, "MAC_CONFIG", (str(etc), str(var), str(tmp_path / "gone")))
+    assert sandbox_._homebrew_files([str(var)]) == [etc / "sub" / "my.cnf"]
+    assert sandbox_._homebrew_files([], limit=1) == []  # a cap, not a walk of everything
+    volume = tmp_path / "volume"
+    (volume / _real(etc).lstrip("/")).mkdir(parents=True)
+    monkeypatch.setattr(sandbox_, "MAC_DATA_VOLUME", str(volume))
+    assert sandbox_._on_data_volume([etc, var]) == [Path(f"{volume}{_real(etc)}")]
