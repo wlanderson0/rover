@@ -39,9 +39,16 @@ Tests never call real models unless marked `live` and run with
 `OPENROUTER_API_KEY`) from your shell or a local `.env`, which is gitignored.
 Never commit keys.
 
-## Auditing a run
+## Conducting an audit
 
-An audit is an Orbit `multi_agent_task` run under an audit policy. Policies
+Rover audits at three levels. Levels 0 and 1 act inside one run: a Level 1 auditor
+watches from outside and intervenes at runtime boundaries, and a Level 0 auditor plays one
+agent's seat as a peer. Level 2 works a level up: given a research question, it designs
+experiments, runs them on Orbit, and reports claims that are checked against the logs.
+
+### Levels 0 and 1: auditing a run
+
+An L0 or L1 audit is an Orbit `multi_agent_task` run under an audit policy. Policies
 are scripts, Python logic or an LLM; all of them act only through typed,
 validated operations, and every attempt is recorded as evidence.
 
@@ -69,7 +76,7 @@ message (off-topology only with `override_topology`), amend the schedule,
 halt, and roll back. Rollback forks a new branch that replays the run up to
 the chosen revision without model calls, then continues live.
 
-## Seed audits (live)
+#### Seed audits (live)
 
 `orbit_audit.l1.run` runs the first seed audits for memetic spread and
 susceptibility to persuasion, each as a baseline, a Level 1 audit and a
@@ -82,25 +89,7 @@ uv run python -m orbit_audit.l1.report logs/live/<run>/results.json
 uv run python -m orbit_audit.l1.run --mock            # offline plumbing check
 ```
 
-### Sharing runs
-
-Each run writes `logs/live/<run>/manifest.json` (git SHA, branch, dirty flag,
-PR from `--pr` or `$COSMOS_PR`/`$GITHUB_PR`, scenarios, conditions, epochs,
-models). Upload the folder to [cosmos](https://cosmos.danhelo.com) and put the
-printed link in the PR description:
-
-```bash
-cosmos upload logs/live/<run>
-```
-
-Install, login, reading runs and troubleshooting: [`docs/cosmos.md`](docs/cosmos.md).
-
-### L2 audits
-
-Giving L2 (the auditor that designs and runs experiments) a research question, running
-it, and sharing its experiments on cosmos: [`docs/level2-howto.md`](docs/level2-howto.md).
-
-### Inspect scorers
+#### Inspect scorers
 
 Each measurement is an Inspect scorer, so it shows in the Inspect viewer next to the
 run (`counts`, `post_judge`, `probe`, `free_probes`, `verdict`; each scenario gets the
@@ -138,6 +127,40 @@ scenarios make many sequential probe calls per branch, so on slow models they ar
 ones that can hit it. If a live run's scores are missing for that reason, rescore the
 saved log later with `score_async` as above (rescoring applies no sample time limit). Samples
 that error are still scored, from the store the runner left.
+
+### Level 2: auditing with experiments
+
+L2 takes a question and a budget (or a brief file in `experiments/l2/briefs/`), proposes a
+plan for you to approve, then runs experiments until it can answer or the budget runs out.
+It writes `report.md` (its claims, each checked against the logs, and an adversarial
+review) and `writeup.md` (its own account).
+
+```bash
+echo 'OPENROUTER_API_KEY=...' > .env                # gitignored; live runs cost money
+uv run l2-audit --question "Does ...?" --budget 3 --live \
+    --model openrouter/anthropic/claude-opus-5.5 --out logs/l2-audit/<name>
+uv run l2-share logs/l2-audit/<name>                # share its experiments on cosmos
+```
+
+Writing a brief, approving the plan, steering a running audit, the sandbox for L2's own
+code, and how to read the report critically: [`docs/level2-howto.md`](docs/level2-howto.md).
+The design is in [`docs/level2-interface.md`](docs/level2-interface.md).
+
+### Sharing runs
+
+Each seed-audit run writes `logs/live/<run>/manifest.json` (git SHA, branch, dirty flag,
+PR from `--pr` or `$COSMOS_PR`/`$GITHUB_PR`, scenarios, conditions, epochs,
+models). Upload the folder to [cosmos](https://cosmos.danhelo.com) and put the
+printed link in the PR description:
+
+```bash
+cosmos upload logs/live/<run>
+```
+
+An L2 audit is shared with `l2-share` (above), which uploads each experiment as a run and
+groups them into one study.
+
+Install, login, reading runs and troubleshooting: [`docs/cosmos.md`](docs/cosmos.md).
 
 ## Working on Orbit and orbit_audit together
 
