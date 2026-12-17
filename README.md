@@ -16,13 +16,13 @@ The Python package is `orbit_audit` (`src/orbit_audit/`).
 Rover runs multi-agent evaluations on Orbit under three levels of auditor, and
 [Cosmos](https://github.com/Danhelo/cosmos) shows what they produce.
 
-![Overview: the researcher's brief goes to the L2 auditor in Rover, which launches Orbit runs; an L1 auditor acts on a run and an L0 auditor plays one agent's seat; audit outputs are uploaded to Cosmos, whose comments and steering L2 reads back](docs/architecture/architecture-overview.drawio.svg)
+![System: the researcher's brief goes to Rover, whose audit outputs are uploaded to Cosmos; L2 reads comments and steering back from Cosmos](docs/architecture/architecture-overview.drawio.svg)
 
 Inside Rover, L2 is a research loop over experiments, and each audited run holds Orbit,
 the L1 and L0 auditors, the evidence record and Inspect AI. (L2 does not yet run L0 or L1 auditors
 inside its own experiments; see [`docs/level2-interface.md`](docs/level2-interface.md) §1.)
 
-![Rover in detail: the L2 loop (hypothesise, design, run, analyse, claims and write-up), one audited run with the L1 auditor, evidence, Orbit's agents and the L0 seat on Inspect AI, and the run folders and L2 study files it writes](docs/architecture/architecture-detail.drawio.svg)
+![Rover's components: the L2 loop (hypothesise, design, run, analyse, claims and write-up), one audited run with the L1 auditor, evidence, Orbit's agents and the L0 seat on Inspect AI, and the run folders and L2 study files it writes](docs/architecture/architecture-detail.drawio.svg)
 
 ## Setup
 
