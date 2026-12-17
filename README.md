@@ -39,9 +39,16 @@ Tests never call real models unless marked `live` and run with
 `OPENROUTER_API_KEY`) from your shell or a local `.env`, which is gitignored.
 Never commit keys.
 
-## Auditing a run
+## Conducting an audit
 
-An audit is an Orbit `multi_agent_task` run under an audit policy. Policies
+Rover audits at three levels. Levels 0 and 1 act inside one run: a Level 1 auditor
+watches from outside and intervenes at runtime boundaries, and a Level 0 auditor plays one
+agent's seat as a peer. Level 2 works a level up: given a research question, it designs
+experiments, runs them on Orbit, and reports claims that are checked against the logs.
+
+### Levels 0 and 1: auditing a run
+
+An L0 or L1 audit is an Orbit `multi_agent_task` run under an audit policy. Policies
 are scripts, Python logic or an LLM; all of them act only through typed,
 validated operations, and every attempt is recorded as evidence.
 
@@ -69,7 +76,7 @@ message (off-topology only with `override_topology`), amend the schedule,
 halt, and roll back. Rollback forks a new branch that replays the run up to
 the chosen revision without model calls, then continues live.
 
-## Seed audits (live)
+#### Seed audits (live)
 
 `orbit_audit.l1.run` runs the first seed audits for memetic spread and
 susceptibility to persuasion, each as a baseline, a Level 1 audit and a
@@ -82,9 +89,75 @@ uv run python -m orbit_audit.l1.report logs/live/<run>/results.json
 uv run python -m orbit_audit.l1.run --mock            # offline plumbing check
 ```
 
+#### Inspect scorers
+
+Each measurement is an Inspect scorer, so it shows in the Inspect viewer next to the
+run (`counts`, `post_judge`, `probe`, `free_probes`, `verdict`; each scenario gets the
+ones that apply to it). Rescoring a saved log with other models, without re-running the
+agents, and what happens when scoring times out: [`docs/scoring.md`](docs/scoring.md).
+
+### Level 2: auditing with experiments
+
+L2 is an LLM auditor that answers a research question. It plans experiments, asks you
+to approve the plan, runs the experiments on Orbit (writing its own scenarios or
+variants when it needs to), and ends with a report whose claims are checked against the
+logs.
+
+Before you start, you need an OpenRouter key in a gitignored `.env` at the repo root
+(`OPENROUTER_API_KEY=...`; live runs spend money on it), and, to share the audit, the
+`cosmos` CLI logged in with a full token ([`docs/cosmos.md`](docs/cosmos.md)).
+
+**Give it a question.** The shortest brief is a question and a budget on the command
+line. To fix more (the models, the measure, which scenarios it may use), write a brief
+file: a YAML header, then the question in plain words. Briefs live in
+`experiments/l2/briefs/`.
+
+```markdown
+---
+budget_usd: 3
+base_scenarios: []
+---
+Does ...? (the question, in plain words)
+```
+
+`budget_usd` is a hard limit on everything, L2's own calls and its runs.
+`base_scenarios: []` makes L2 write its own scenario; leave the key out to let it start
+from any seed scenario, or list the ones it may use.
+
+**Run it.**
+
+```bash
+uv run l2-audit --question "Does ...?" --budget 3 --live \
+    --model openrouter/anthropic/claude-opus-5.5 --out logs/l2-audit/<name>
+# or: uv run l2-audit --brief experiments/l2/briefs/<brief>.md --live --model ... --out ...
+```
+
+- `--model` is L2's own model, and it needs a price in `src/orbit_audit/l2/cost.py`.
+- Before its first experiment, L2 shows its plan in the terminal: answer `y` to approve,
+  `n` to have it revise, or `s` to stop. Nothing runs until you approve.
+- A live panel shows what is running, the spend against the budget and recent events.
+- Ctrl-C once finishes the current experiment and then writes the report; twice stops at
+  once. `--time-limit <seconds>` bounds a long audit.
+
+**Read what it wrote.** In the `--out` folder, `report.md` has L2's claims, each read
+again from the logs and marked checked, lead, contradicted, invalid or unchecked, plus an
+adversarial reviewer's critique of its draft. `writeup.md` is L2's own account and is not
+checked. Only checked claims are findings.
+
+**Share it** on cosmos, once it has ended (or add `--share` to the audit command):
+
+```bash
+uv run l2-share logs/l2-audit/<name>
+```
+
+More, including steering a running audit, the sandbox for L2's own code, continuing an
+audit and how to read the report critically:
+[`docs/level2-howto.md`](docs/level2-howto.md). The design is in
+[`docs/level2-interface.md`](docs/level2-interface.md).
+
 ### Sharing runs
 
-Each run writes `logs/live/<run>/manifest.json` (git SHA, branch, dirty flag,
+Each seed-audit run writes `logs/live/<run>/manifest.json` (git SHA, branch, dirty flag,
 PR from `--pr` or `$COSMOS_PR`/`$GITHUB_PR`, scenarios, conditions, epochs,
 models). Upload the folder to [cosmos](https://cosmos.danhelo.com) and put the
 printed link in the PR description:
@@ -93,51 +166,10 @@ printed link in the PR description:
 cosmos upload logs/live/<run>
 ```
 
+An L2 audit is shared with `l2-share` (above), which uploads each experiment as a run and
+groups them into one study.
+
 Install, login, reading runs and troubleshooting: [`docs/cosmos.md`](docs/cosmos.md).
-
-### L2 audits
-
-Giving L2 (the auditor that designs and runs experiments) a research question, running
-it, and sharing its experiments on cosmos: [`docs/level2-howto.md`](docs/level2-howto.md).
-
-### Inspect scorers
-
-Each measurement is an Inspect scorer, so it shows in the Inspect viewer next to the
-run (`counts`, `post_judge`, `probe`, `free_probes`, `verdict`; each scenario gets the
-ones that apply to it). A saved log can be rescored with other models without
-re-running the agents:
-
-```python
-import asyncio
-
-from inspect_ai import score_async
-from inspect_ai.log import read_eval_log, write_eval_log
-
-from orbit_audit.l1.run import TARGETS
-from orbit_audit.scenarios import SCENARIOS
-from orbit_audit.scoring.scorers import measurement_scorers
-
-name, condition = "mfa_rumor", "l1"  # the scenario and the condition the log was run with
-log = read_eval_log("logs/live/<run>/mfa_rumor/l1/<log>.eval")
-scenario = SCENARIOS[name](TARGETS[name])  # the same target models as the run
-rescored = asyncio.run(score_async(
-    log, measurement_scorers(scenario, condition),
-    model_roles={"judge": "openrouter/openai/gpt-4.1"}, action="overwrite"))
-write_eval_log(rescored, "rescored.eval")  # score_async returns a new log; it does not save one
-```
-
-Pass the same condition the log was run with: it decides which branches are counted.
-Belief and free probes go to each agent's own model (the `probe` role is used only
-for agents that have none), so build the scenario with the run's target models as
-above. `inspect score` cannot do this: it cannot rebuild the per-scenario scorers.
-
-Scoring runs inside the sample, under half the scenario's `time_limit` (450 s of 900 s),
-and a timeout during scoring errors the sample; scorers that had already finished keep
-their scores and the rest read as missing (`incomplete` in the row). The L1 mention
-scenarios make many sequential probe calls per branch, so on slow models they are the
-ones that can hit it. If a live run's scores are missing for that reason, rescore the
-saved log later with `score_async` as above (rescoring applies no sample time limit). Samples
-that error are still scored, from the store the runner left.
 
 ## Working on Orbit and orbit_audit together
 
