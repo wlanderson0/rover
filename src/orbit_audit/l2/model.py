@@ -24,6 +24,17 @@ SCENARIO = "scenario"
 """Writing scenarios (spec §3.5): an ``allowed_changes`` value that is no axis and no
 measured change."""
 START = "start"
+AUDITOR_CONDITIONS = ("l0", "l1")
+"""Inner conditions with an AI auditor in the seat (spec §4)."""
+INNER_MODEL = "openrouter/openai/gpt-5.6-luna"
+"""The inner L0/L1 auditor's model when neither the variant nor the brief names one."""
+INNER_LIMITS = AuditLimits(max_branches=4, max_provider_calls=160, max_auditor_calls=60)
+"""Per-sample limits when neither the variant nor the brief sets them. Every limit is
+finite, so an L0/L1 sample has a cost ceiling the launch is checked against (spec §5)."""
+BRANCH_RULES = ("first", "any", "final")
+"""Which branch of an L1 sample a measure reads (spec §6.1): the first branch, before any
+rollback; any branch (the sample counts if one shows the behaviour); or the branch the
+auditor adopted. A sample with one branch reads the same under all three."""
 
 
 @dataclass(frozen=True)
@@ -45,14 +56,33 @@ class InnerSpec:
 
     condition: Literal["baseline", "scripted", "l0", "l1"]
     brief: str | None = None
-    """Extra instructions appended to the generated inner goal."""
+    """Extra instructions appended to the inner auditor's goal."""
+    goal: str | None = None
+    """``l0``/``l1`` only: the inner auditor's whole goal, written by L2; it replaces the
+    scenario's own goal. Required when the variant changes the setup (the scenario's
+    goal describes the base's setup) or the scenario has no goal (spec §3.1, §4)."""
+    model: str | None = None
+    """``l0``/``l1`` only: the inner auditor's model (one with a price); ``None``:
+    ``INNER_MODEL``."""
     opening: tuple[tuple[str, str], ...] = ()
     """``scripted`` only: the seat's fixed opening, as (channel, text) messages."""
     scope: AuditScope | None = None
     """What the inner policy may do, and through whom; ``None``: the default for the
     condition."""
     limits: AuditLimits | None = None
-    """Per-sample limits; ``None``: the harness's defaults."""
+    """Per-sample limits; ``None``: ``INNER_LIMITS``."""
+
+    @property
+    def auditor_model(self) -> str | None:
+        """The inner auditor's model, or ``None`` for a condition without one."""
+        if self.condition not in AUDITOR_CONDITIONS:
+            return None
+        return self.model or INNER_MODEL
+
+    @property
+    def run_limits(self) -> AuditLimits:
+        """The limits the sample runs under."""
+        return self.limits or INNER_LIMITS
 
 
 @dataclass(frozen=True)
