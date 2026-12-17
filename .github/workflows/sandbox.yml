@@ -71,6 +71,30 @@ jobs:
         run: >-
           L2_SANDBOX_TESTS=require uv run --locked pytest -q --tb=short
           tests/unit/test_l2_sandbox.py tests/e2e/test_l2_sandbox.py
+      - name: Check the sandbox and run its tests with Homebrew's Python
+        # Homebrew's Python loads OpenSSL for _ssl from Homebrew's prefix, outside the
+        # interpreter's own directories: the case the library rules exist for. The
+        # uv-managed Python above links OpenSSL in, so it does not cover this.
+        if: ${{ runner.os == 'macOS' && !cancelled() }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          UV_PROJECT_ENVIRONMENT: .venv-brew
+        run: |
+          brew list python@3.13 >/dev/null 2>&1 || brew install python@3.13
+          brew_python="$(brew --prefix python@3.13)/bin/python3.13"
+          uv venv .venv-brew --python "$brew_python"
+          uv sync --locked
+          # Fail here, not later, if uv picked another interpreter or _ssl links OpenSSL in.
+          base=$(.venv-brew/bin/python -c 'import sys; print(sys.base_prefix)')
+          ssl_module=$(.venv-brew/bin/python -c 'import _ssl; print(_ssl.__file__)')
+          echo "base prefix: $base"
+          echo "_ssl: $ssl_module"
+          case "$base" in "$(brew --prefix)"/*) ;; *) echo "not Homebrew's Python"; exit 1;; esac
+          otool -L "$ssl_module" | grep "$(brew --prefix)/"
+          uv run --locked python -m orbit_audit.l2.sandbox --check
+          L2_SANDBOX_TESTS=require uv run --locked pytest -q --tb=short \
+            tests/unit/test_l2_sandbox.py tests/e2e/test_l2_sandbox.py
       - name: Show what the macOS sandbox denied
         if: failure() && runner.os == 'macOS'
         run: |
