@@ -531,7 +531,9 @@ def test_an_interpreter_reached_through_a_link_starts_in_the_sandbox(box, tmp_pa
     """uv's interpreters sit behind a link (``cpython-3.13-...`` to ``cpython-3.13.9-...``),
     and a virtualenv names its base by that link: the sandbox has to carry it."""
     os.symlink(sys.base_prefix, tmp_path / "base")
-    python = tmp_path / "base" / "bin" / f"python{sys.version_info[0]}"
+    # The versioned name: Homebrew ships ``python3`` only for its default Python, so a
+    # python@3.13 next to a newer default has ``python3.13`` and no ``python3``.
+    python = tmp_path / "base" / "bin" / f"python{sys.version_info[0]}.{sys.version_info[1]}"
     subprocess.run([python, "-m", "venv", "--without-pip", tmp_path / "venv"], check=True)
     (tmp_path / "w").mkdir()
     # The bare venv has no orbit_audit dependencies, so load the module (stdlib only) by path.
