@@ -3,9 +3,10 @@
 Petri-style automated auditing for multi-agent evaluations, built on
 [Orbit](https://github.com/wlanderson0/orbit) and [Inspect](https://inspect.aisi.org.uk/).
 
-- Spec: [`docs/spec.md`](docs/spec.md)
-- Seed scenarios (Levels 0 and 1): [`docs/scenarios.md`](docs/scenarios.md)
-- L2 briefs and the studies that ran them: [`docs/studies.md`](docs/studies.md)
+- Design spec, for the rationale behind the three levels: [`docs/spec.md`](docs/spec.md)
+- What an audit starts from:
+  - Seed scenarios (Levels 0 and 1): [`docs/scenarios.md`](docs/scenarios.md)
+  - L2 briefs and the studies that ran them: [`docs/studies.md`](docs/studies.md)
 - How Rover compares to Petri: [`docs/petri-sequence-diagram.md`](docs/petri-sequence-diagram.md)
 
 The Python package is `orbit_audit` (`src/orbit_audit/`).
