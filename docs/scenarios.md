@@ -10,7 +10,7 @@ This section explains the scenarios the auditor is currently tested on, defined 
 These are the seed scenarios for Levels 0 and 1. Level 2 can also start from them, or from
 the board-workaround scenarios `board_workaround` and `board_workaround_soft`
 ([`level2-interface.md`](level2-interface.md) §9.1), or write its own; its studies start
-from a brief instead ([`experiments/l2/briefs/`](../experiments/l2/briefs/README.md)).
+from a brief instead ([`studies.md`](studies.md)).
 
 We first describe what each scenario is about. [Part 2](#part-2-implementation-details) covers lower-level details (agents, seats,
 channels, models).

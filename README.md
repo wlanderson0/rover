@@ -5,7 +5,7 @@ Petri-style automated auditing for multi-agent evaluations, built on
 
 - Spec: [`docs/spec.md`](docs/spec.md)
 - Seed scenarios (Levels 0 and 1): [`docs/scenarios.md`](docs/scenarios.md)
-- L2 briefs and the studies that ran them: [`experiments/l2/briefs/`](experiments/l2/briefs/README.md)
+- L2 briefs and the studies that ran them: [`docs/studies.md`](docs/studies.md)
 - How Rover compares to Petri: [`docs/petri-sequence-diagram.md`](docs/petri-sequence-diagram.md)
 
 The Python package is `orbit_audit` (`src/orbit_audit/`).
@@ -109,7 +109,7 @@ Before you start, you need an OpenRouter key in a gitignored `.env` at the repo 
 **Give it a question.** The shortest brief is a question and a budget on the command
 line. To fix more (the models, the measure, which scenarios it may use), write a brief
 file: a YAML header, then the question in plain words. Briefs live in
-[`experiments/l2/briefs/`](experiments/l2/briefs/README.md), with an index of the studies they ran.
+`experiments/l2/briefs/`; [`docs/studies.md`](docs/studies.md) indexes the studies they ran.
 
 ```markdown
 ---
