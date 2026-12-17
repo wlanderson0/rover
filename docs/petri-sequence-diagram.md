@@ -3,7 +3,7 @@
 High-level view of how `inspect_petri` plugs into a standard Inspect `Task`, and how `orbit_audit` (this repo) plugs into the same lifecycle on top of Orbit.
 
 - Petri: derived from `_task/audit.py`, `_auditor/auditor.py`, `_judge/judge.py` and `target/*`, checked against `inspect_petri` at commit `c962c82`.
-- orbit_audit: derived from `src/orbit_audit/` (`task.py`, `runner.py`, `controller.py`, `branches.py`, `policy.py`, `delivery.py`, `scope.py`, `ops.py`, `evidence.py`, `auditor/*`).
+- orbit_audit: derived from `src/orbit_audit/` (`task.py`, `runner.py`, `controller.py`, `branches.py`, `policy.py`, `delivery.py`, `scope.py`, `ops.py`, `evidence.py`, `l1/*`).
 
 For the specification see [`spec.md`](spec.md) (§3.2 boundaries, §3.6 rollback, §5.5 control operations).
 
