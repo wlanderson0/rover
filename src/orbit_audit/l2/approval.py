@@ -26,7 +26,8 @@ KEYS = {"y": "approve", "yes": "approve", "n": "revise", "no": "revise", "s": "s
 
 Approver = Callable[[str], dict[str, Any]]
 """``approve(text) -> {"answer": one of ANSWERS, "note": str}``; ``text`` is the plan as
-the user is shown it."""
+the user is shown it. It may also give ``by`` (who answered) and ``via`` (``terminal``,
+``local`` or ``cosmos``), which are recorded."""
 
 
 def terminal_approver(status_of: Callable[[], Any] = lambda: None,
@@ -61,15 +62,93 @@ def terminal_approver(status_of: Callable[[], Any] = lambda: None,
     return approve
 
 
+def steered_approver(steering: Any, terminal: bool, status_of: Callable[[], Any] = lambda: None,
+                     console: Any = None, stdin: Any = None) -> Approver:
+    """An approver for a steered audit: the plan goes to the mailbox as a question
+    (``Steering.plan_question``), so it can be answered from Cosmos or with ``python -m
+    orbit_audit.l2.steer answer``, and the mailbox is still read while it waits, so a stop
+    or a pause request works. With ``terminal``, the plan is shown and can be answered here
+    too: the first answer wins. If the mailbox can no longer be read, the terminal asks
+    alone; with no terminal either, the audit stops, since no answer could come."""
+    import os
+    import select
+    import sys
+
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.text import Text
+
+    console = console or Console()
+    stdin = stdin or sys.stdin
+    asking = terminal_approver(status_of, console)
+    prompt = "Approve this plan? [y]es / [n]o, L2 revises it / [s]top the audit: "
+
+    def approve(text: str) -> dict[str, Any]:
+        if not terminal:
+            given = steering.plan_question(text)
+            return given if given is not None else {
+                "answer": "stop", "note": "no answer can come: the mailbox is no longer read "
+                                          "and there is no terminal"}
+        status = status_of()
+        with status.paused() if status is not None else nullcontext():
+            console.print(Panel(Text(text), title="L2's audit plan, for your approval (here "
+                                "or through the mailbox)", title_align="left"))
+            console.print(prompt, end="", markup=False)
+            typed = {"closed": False, "rest": b""}
+
+            def answer_here(seconds: float) -> str | None:
+                """An answer typed here within ``seconds``, if a whole line came. Read from
+                the descriptor, unbuffered: a buffered reader could hold a typed line that
+                ``select`` no longer sees."""
+                if typed["closed"]:
+                    time.sleep(seconds)
+                    return None
+                if b"\n" not in typed["rest"]:
+                    ready, _, _ = select.select([stdin], [], [], seconds)
+                    if not ready:
+                        return None
+                    got = os.read(stdin.fileno(), 1024)
+                    if not got:  # the terminal closed: the mailbox may still answer
+                        typed["closed"] = True
+                        return None
+                    typed["rest"] += got
+                    if b"\n" not in typed["rest"]:
+                        return None
+                line, _, typed["rest"] = typed["rest"].partition(b"\n")
+                if (word := line.decode(errors="replace").strip().lower()) in KEYS:
+                    return KEYS[word]
+                console.print(prompt, end="", markup=False)
+                return None
+
+            given = steering.plan_question(text, answer_here)
+            if given is not None and given.get("via") == "terminal":
+                try:
+                    given["note"] = console.input("A note for L2 (optional; Enter to skip): ",
+                                                  markup=False).strip()
+                except EOFError:
+                    given["note"] = ""
+            elif given is not None:
+                console.print(f"\nanswered through the mailbox by {given['by']}: "
+                              f"{given['answer']}", markup=False, highlight=False)
+        return given if given is not None else asking(text)
+
+    return approve
+
+
 def decide(approve: Approver, text: str) -> dict[str, Any]:
     """Ask ``approve``; the answer as recorded. An approver that fails, or answers
     something else, never approves: the audit stops, since no answer could come."""
+    by = via = None
     try:
         given = approve(text)
         answer, note = given.get("answer"), str(given.get("note") or "")
-        if answer not in ANSWERS:
+        if answer in ANSWERS:
+            by, via = given.get("by"), given.get("via")
+        else:
             answer, note = "stop", f"the approval gave no answer L2 can act on ({answer!r})"
     except Exception as error:
         answer, note = "stop", f"the approval failed: {type(error).__name__}: {error}"
-    return {"answer": answer, "note": " ".join(note.split()), "by": "user",
+    return {"answer": answer, "note": " ".join(note.split()),
+            "by": by if isinstance(by, str) and by else "user",
+            **({"via": via} if isinstance(via, str) and via else {}),
             "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
