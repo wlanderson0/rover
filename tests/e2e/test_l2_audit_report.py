@@ -95,9 +95,23 @@ def test_a_report_without_conclusions_says_why(tmp_path):
     tools = tools_for(tmp_path)
     text = write_report(tools, "the token limit stopped L2").read_text()
     assert "not ended by L2: the token limit stopped L2" in text
+    # nothing ran, so the status line does not say experiments ran (a stop at the plan)
+    assert "Status: not ended by L2: the token limit stopped L2. No experiment ran." in text
+    assert "Experiments ran on" not in text
     assert "None: the token limit stopped L2." in text
     assert "No experiment was launched in this audit." in text and "No variant ran." in text
     assert "L2 asked for no comparison or score table." in text
+
+
+def test_a_launch_whose_variants_were_all_rejected_ran_nothing(tmp_path):
+    """``runs.jsonl`` is written before anything runs, so its presence is not a run."""
+    tools = tools_for(tmp_path)
+    tools.call("run_experiment", variants=[{**V1, "control": "Z"}], epochs=1,
+               rationale="a test launch")
+    text = render(tools, "stopped")
+    assert "No experiment ran." in text and "Experiments ran on" not in text
+    assert tools.call("run_experiment", variants=[C0], epochs=1, rationale="a test launch")[0]
+    assert "Experiments ran on the offline mock" in render(tools, "stopped")
 
 
 def test_an_analysis_only_report_and_a_damaged_trace(tmp_path):

@@ -70,8 +70,9 @@ class Outside(Sandbox):
     show that the check catches a sandbox that does not hold, and how a run that never
     sends the ready byte is told apart from code that fails."""
 
-    def __init__(self, bootstrap: str = BOOTSTRAP, chdir: bool = True) -> None:
-        super().__init__("bwrap", sys.executable)
+    def __init__(self, bootstrap: str = BOOTSTRAP, chdir: bool = True,
+                 kind: str = "bwrap") -> None:
+        super().__init__(kind, sys.executable)
         object.__setattr__(self, "bootstrap", bootstrap)
         object.__setattr__(self, "chdir", chdir)
 
@@ -114,6 +115,46 @@ def test_the_check_fails_a_sandbox_whose_code_is_not_in_the_audit_directory(monk
     found = sandbox_.check(Outside(chdir=False))
     held, detail = found.properties["starts"]
     assert not held and detail == "the probe ran, but not in the audit directory: /"
+
+
+@pytest.mark.enable_socket
+def test_the_macos_check_tries_homebrews_files_and_the_data_volume(monkeypatch, tmp_path):
+    """A macOS sandbox that let the code read Homebrew's configuration, or a hidden file
+    by its path on the data volume, fails the check, naming both."""
+    monkeypatch.setattr(sandbox_, "OUTBOUND", "127.0.0.1")
+    config = tmp_path / "homebrew" / "etc"
+    (config / "postgresql").mkdir(parents=True)
+    (config / "postgresql" / "pg_hba.conf").write_text("secret\n")
+    monkeypatch.setattr(sandbox_, "MAC_CONFIG", (str(config),))
+    volume = tmp_path / "volume"
+    monkeypatch.setattr(sandbox_, "MAC_DATA_VOLUME", str(volume))
+    base = tmp_path / "base"
+    base.mkdir()
+    alias = Path(str(volume) + os.path.realpath(base)) / ".env"
+    alias.parent.mkdir(parents=True)
+    alias.write_text("OPENROUTER_API_KEY=x\n")
+    found = sandbox_.check(Outside(kind="sandbox-exec"), base=base)
+    held, detail = found.properties["hidden-files"]
+    assert not held and "pg_hba.conf" in detail and str(alias) in detail
+    assert str(config) in detail  # its listing too
+
+
+@pytest.mark.enable_socket
+def test_a_check_that_cannot_find_the_libraries_fails_and_leaves_nothing(monkeypatch,
+                                                                         tmp_path):
+    """``always_reads`` runs before any canary is written: when it fails, the check fails
+    on ``starts`` with the reason and the home directory gets no canary."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    def refuse(*_):
+        raise SandboxFailed("refused: more than 200 libraries outside")
+
+    monkeypatch.setattr(sandbox_, "mac_libraries", refuse)
+    found = sandbox_.check(Outside(kind="sandbox-exec"), base=tmp_path / "base")
+    assert found.properties == {"starts": (False, "refused: more than 200 libraries outside")}
+    assert list(home.iterdir()) == []
 
 
 @pytest.mark.enable_socket
@@ -490,7 +531,9 @@ def test_an_interpreter_reached_through_a_link_starts_in_the_sandbox(box, tmp_pa
     """uv's interpreters sit behind a link (``cpython-3.13-...`` to ``cpython-3.13.9-...``),
     and a virtualenv names its base by that link: the sandbox has to carry it."""
     os.symlink(sys.base_prefix, tmp_path / "base")
-    python = tmp_path / "base" / "bin" / f"python{sys.version_info[0]}"
+    # The versioned name: Homebrew ships ``python3`` only for its default Python, so a
+    # python@3.13 next to a newer default has ``python3.13`` and no ``python3``.
+    python = tmp_path / "base" / "bin" / f"python{sys.version_info[0]}.{sys.version_info[1]}"
     subprocess.run([python, "-m", "venv", "--without-pip", tmp_path / "venv"], check=True)
     (tmp_path / "w").mkdir()
     # The bare venv has no orbit_audit dependencies, so load the module (stdlib only) by path.

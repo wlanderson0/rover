@@ -148,6 +148,7 @@ def render(tools: Tools, why_no_conclusions: str | None = None) -> str:
     out = [f"# L2 audit report: {audit.out.name}", ""]
     status = how_it_ended(tools, why_no_conclusions)
     where = (f"Analysis only, on the runs in {audit.analysis}." if audit.analysis else
+             "No experiment ran." if not any_epoch_ran(audit) else
              "Experiments ran on " + ("the offline mock models." if audit.mock else
                                       "live models."))
     out += [f"Status: {status}. {where}", ""]
@@ -1026,6 +1027,27 @@ def relink(out: Path) -> Path:
         writeup.write_text(body.rstrip("\n") + "\n\n" + "\n".join(tail) + "\n" if tail
                            else body)
     return report
+
+
+def any_epoch_ran(audit: Any) -> bool:
+    """Whether some variant of the audit's experiments has at least one epoch done.
+    ``runs.jsonl`` is written before anything runs (a row per checked variant), so its
+    presence says nothing; a line that cannot be read counts as a run, so a damaged file
+    never makes the report say nothing ran."""
+    for source in audit.experiments():
+        path = source / "runs.jsonl"
+        if not path.is_file():
+            continue
+        for line in path.read_text(errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                return True
+            if not isinstance(row, dict) or row.get("epochs_done"):
+                return True
+    return False
 
 
 def how_it_ended(tools: Tools, why_no_conclusions: str | None = None) -> str:
