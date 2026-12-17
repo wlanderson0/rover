@@ -2,7 +2,6 @@
 
 Petri-style automated auditing for multi-agent evaluations, built on
 [Orbit](https://github.com/wlanderson0/orbit) and [Inspect](https://inspect.aisi.org.uk/).
-Previously called ma-auto-evals.
 
 - Spec: [`docs/spec.md`](docs/spec.md)
 - Test contract: [`docs/auditor-tests.md`](docs/auditor-tests.md)
