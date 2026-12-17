@@ -9,13 +9,7 @@ Previously called ma-auto-evals.
 - Background: [`docs/petri-in-orbit.md`](docs/petri-in-orbit.md),
   [`docs/petri-sequence-diagram.md`](docs/petri-sequence-diagram.md)
 
-The Python package is `orbit_audit` (`src/orbit_audit/`). It depends on a pinned
-fork of Orbit, [`Danhelo/orbit`](https://github.com/Danhelo/orbit), which carries
-the small runtime seams the auditor needs until they are merged upstream. The pin is
-currently the `l2/agent-generate-config` branch of
-[`jrhender/orbit`](https://github.com/jrhender/orbit): that fork's pin plus a per-agent
-`generate_config`, which L2 uses to give every agent the same run settings, and an
-optional per-developer claim limit in Orbit's Jira environment.
+The Python package is `orbit_audit` (`src/orbit_audit/`).
 
 ## Architecture
 
@@ -147,10 +141,11 @@ that error are still scored, from the store the runner left.
 
 ## Working on Orbit and orbit_audit together
 
-Clone the fork next to this repo and install it editable over the pinned copy:
+Orbit is pinned to a fork; `[tool.uv.sources]` in `pyproject.toml` names its repository
+and commit. Clone that fork next to this repo and install it editable over the pinned copy:
 
 ```bash
-git clone https://github.com/Danhelo/orbit ../orbit
+git clone -b l2/agent-generate-config https://github.com/jrhender/orbit ../orbit
 cd ../orbit && git remote add upstream https://github.com/wlanderson0/orbit && cd -
 uv sync
 uv pip install -e ../orbit
