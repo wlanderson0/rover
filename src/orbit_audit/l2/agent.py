@@ -410,7 +410,8 @@ SCENARIO_FIELDS = (
     ("team", "TeamSetup", "the team_setup(...) the task was built from, so ready-made "
                           "changes apply"),
     ("goal", "str", "instructions for an inner L0/L1 auditor; the scripted and baseline "
-                    "conditions do not use it (\"\" is fine)"),
+                    "conditions do not use it (\"\" is fine, and a variant's inner.goal "
+                    "replaces it)"),
     ("probes", "dict[str, Probe]", "target -> a private multiple-choice question asked after "
                                    "the run, with the answer that counts as adopting. The "
                                    "agent is asked the question followed by \"Answer with "
