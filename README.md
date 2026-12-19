@@ -203,3 +203,9 @@ tests/support/            scripted mockllm builders
 experiments/              L2 briefs (l2/briefs/) and analyses (l2/analysis/), findings/
 docs/                     spec and design notes; architecture/ holds the diagrams
 ```
+
+## Contact
+
+Interested in Rover, or have feedback? Email the team at
+[automated-evaluations-aaaav3yssabmkw2lnmhaknzl5e@spar2025.slack.com](mailto:automated-evaluations-aaaav3yssabmkw2lnmhaknzl5e@spar2025.slack.com),
+which posts to our Slack channel.
