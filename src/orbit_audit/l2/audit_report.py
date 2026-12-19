@@ -384,6 +384,12 @@ def _plan(tools: Tools) -> list[str]:
                    {"approve": "approved", "revise": "**not approved**: L2 was asked to revise",
                     "stop": "**the user stopped the audit**"}.get(answer.get("answer"),
                                                                   "unknown answer"))
+        via = (answer or {}).get("via")
+        if via in ("cosmos", "local"):  # steered: answered through the mailbox
+            verdict += (f" by {_inline(answer.get('by'))}, through the mailbox"
+                        + (" from Cosmos" if via == "cosmos" else ""))
+        elif via == "audit":
+            verdict = "withdrawn: the audit was stopping"
         out.append(f"- Version {row.get('version')} (call {row.get('trace_seq')}): {verdict}"
                    + (f" (sent because {_inline(row['sent_because'])})"
                       if row.get("sent_because") else "")

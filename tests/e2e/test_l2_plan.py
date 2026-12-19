@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from types import SimpleNamespace
 
 import pytest
 from inspect_ai.tool import ToolDef
@@ -205,19 +204,6 @@ def test_a_stop_while_the_user_answers_wins_over_the_answer(tmp_path):
         ok, text = tools.call("plan_audit", **PLAN)
         assert not ok and "The audit is stopping (interrupted by hand" in text
         assert "conclude" in text and "Revise it" not in text
-
-
-def test_a_steered_audit_says_in_its_outbox_that_it_waits_in_the_terminal(tmp_path):
-    said = []
-    audit = Audit.create(brief(tmp_path, 1.0), tmp_path / "audit", mock=True,
-                         launch=InProcess())
-    audit.steering = SimpleNamespace(reply=lambda text: said.append(text), step=None,
-                                     summary=dict)
-    tools = Tools(audit, approve=User(("approve", "")))
-    assert tools.call("plan_audit", **PLAN)[0]
-    assert said == ["(From the audit, not L2.) Version 1 of L2's plan is waiting for approval "
-                    "in the terminal where the audit runs. Requests sent now are read once "
-                    "it is answered."]
 
 
 def test_the_user_can_stop_the_audit_at_its_plan(tmp_path):

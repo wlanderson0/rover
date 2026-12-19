@@ -575,6 +575,7 @@ class Outbox:
     acks: list[dict[str, Any]] = field(default_factory=list)
     asks: dict[str, dict[str, Any]] = field(default_factory=dict)
     closed: dict[str, str] = field(default_factory=dict)
+    says: dict[str, dict[str, Any]] = field(default_factory=dict)
     numbers: dict[str, int] = field(default_factory=lambda: {"ask": 0, "say": 0})
 
     @classmethod
@@ -594,6 +595,8 @@ class Outbox:
                 found.asks[row["ask_key"]] = row
             elif kind == "ask_closed" and isinstance(row.get("ask_key"), str):
                 found.closed.setdefault(row["ask_key"], str(row.get("state")))
+            elif kind == "say" and isinstance(row.get("say_key"), str):
+                found.says[row["say_key"]] = row
             for key in ("ask_key", "say_key"):
                 if isinstance(row.get(key), str) and (m := _KEY.fullmatch(row[key])):
                     found.numbers[m[1]] = max(found.numbers[m[1]], int(m[2]))
@@ -1066,6 +1069,81 @@ class Steering:
         return f"Sent as {key}" + (f", in reply to note {note_id}." if note_id else ".")
 
 
+    # ------------------------------------------------- the plan's approval
+    def plan_question(self, plan: str, answer_here: Callable[[float], str | None] | None = None
+                      ) -> dict[str, Any] | None:
+        """Ask the researchers to approve L2's plan (``plan_audit``; ``approval``): the plan
+        goes out as ``say`` lines (no ``in_reply_to``), then a question with the choices
+        ``PLAN_CHOICES``, no default and no timeout. Blocks (L2's tool calls run in a worker
+        thread), reading the mailbox about once a ``poll_s``; ``answer_here(seconds)``, when
+        given, waits that long for an answer in the terminal and returns one of the choices
+        or ``None``. The first answer wins, from either side. An answer with text and no
+        choice is ``revise``: only a choice approves.
+
+        Returns ``{"answer", "note", "by", "via"}``; ``stop`` when the audit is stopping (a
+        stop request, a Ctrl-C) or the question was refused at the write while nothing else
+        can answer; ``None`` when the mailbox cannot be used (no longer read, or the audit
+        has ended), so the caller asks some other way."""
+        if self.broken is not None or self.ended:
+            return None
+        with self._reading:  # the plan and its question are written together
+            keys = []
+            for chunk in _chunks(plan, MAX_SAY):
+                self.numbers["say"] += 1
+                keys.append(f"say-{self.numbers['say']}")
+                self._out({"type": "say", "say_key": keys[-1], "in_reply_to": None,
+                           "text": chunk})
+            self.numbers["ask"] += 1
+            ask = Ask(key=f"ask-{self.numbers['ask']}",
+                      text=f"Approve L2's audit plan ({', '.join(keys)})? approve: experiments "
+                           "may run, with the plan's models only; revise: L2 revises it (your "
+                           "text tells it how); stop: the audit concludes now.",
+                      choices=list(PLAN_CHOICES), allow_text=True, default=None)
+            self._out({"type": "ask", "ask_key": ask.key, "text": ask.text,
+                       "choices": ask.choices, "allow_text": True, "default_choice": None,
+                       "cost": None, "timeout_s": None, "asked_at": stamp(now())})
+            if self.broken is not None:
+                return None
+            self.asks[ask.key] = ask
+        self.say(f"steering: L2's plan waits for approval ({ask.key}; the plan is "
+                 f"{', '.join(keys)}). Answer with: python -m orbit_audit.l2.steer answer "
+                 f"{ask.key} approve|revise|stop [--text <note for L2>]")
+        stopped = self.audit.interrupts
+        while True:
+            self.poll()
+            if (answer := ask.answer) is not None:
+                choice = answer.payload.get("choice", "revise")
+                return {"answer": choice, "note": answer.text or "",
+                        "by": who(answer.author), "via": answer.via}
+            if self.audit.interrupts > stopped or self.ended or self.audit.ended:
+                self._close_ask(ask.key, "withdrawn")
+                return {"answer": "stop", "by": "audit", "via": "audit",
+                        "note": f"the audit is stopping ({self.audit.halted})"}
+            if self.broken is not None:
+                self.asks.pop(ask.key, None)
+                return None
+            if answer_here is None:
+                time.sleep(self.poll_s)
+            elif (choice := answer_here(self.poll_s)) is not None:
+                self._close_ask(ask.key, "answered")
+                return {"answer": choice, "note": "", "by": "user", "via": "terminal"}
+
+
+PLAN_CHOICES = ("approve", "revise", "stop")
+"""The choices of the plan's question (``Steering.plan_question``): ``approval.ANSWERS``."""
+
+
+def _chunks(text: str, size: int) -> list[str]:
+    """``text`` in pieces of at most ``size`` characters, cut at a line where one fits."""
+    pieces, rest = [], text
+    while len(rest) > size:
+        cut = rest.rfind("\n", 0, size)
+        cut = cut if cut > 0 else size
+        pieces.append(rest[:cut])
+        rest = rest[cut:].lstrip("\n")
+    return [*pieces, rest] if rest else pieces or [" "]
+
+
 def frame(note: Request) -> str:
     """A note as L2 reads it: who wrote it, that a researcher allowed to direct this audit
     wrote it, and that the brief's limits still hold. The frame is no boundary: it says who
@@ -1195,7 +1273,8 @@ def status(mailbox: Mailbox, as_json: bool) -> int:
     asks = [{"ask_key": key, "text": ask.get("text"), "choices": ask.get("choices"),
              "allow_text": ask.get("allow_text"), "default_choice": ask.get("default_choice"),
              "cost": ask.get("cost"), "timeout_s": ask.get("timeout_s"),
-             "asked_at": ask.get("asked_at"), "left_s": _left(ask)}
+             "asked_at": ask.get("asked_at"), "left_s": _left(ask),
+             "shows": _shown(found, ask)}
             for key, ask in found.open_asks().items()] if state == "reading" else []
     acks = found.acks[-10:]
     if as_json:
@@ -1222,6 +1301,8 @@ def status(mailbox: Mailbox, as_json: bool) -> int:
               + (f"; {ask['left_s']} s left before it answers itself"
                  if ask["left_s"] is not None else "")
               + ("; takes text" if ask["allow_text"] else ""))
+        for say in ask["shows"]:  # e.g. L2's plan, which a plan's question names
+            print(f"  {escape(say['say_key'])}:\n" + _indent(escape(say["text"], newlines=True)))
     if not asks:
         print("open questions: none")
     print(f"last acks ({len(acks)}):" if acks else "acks: none")
@@ -1231,6 +1312,15 @@ def status(mailbox: Mailbox, as_json: bool) -> int:
               + (f": {escape(ack['reason'])}" if "reason" in ack else "")
               + (f" ({escape(ack['kind'])}, sent on the machine)" if "kind" in ack else ""))
     return 0
+
+
+def _shown(found: Outbox, ask: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The ``say`` lines a question names in its text (a plan's question names the plan's),
+    as ``{say_key, text}``."""
+    text = ask.get("text") if isinstance(ask.get("text"), str) else ""
+    return [{"say_key": key, "text": str(found.says[key].get("text"))}
+            for key in dict.fromkeys(re.findall(r"\bsay-\d+\b", text, re.ASCII))
+            if key in found.says]
 
 
 def _left(ask: Mapping[str, Any]) -> int | None:

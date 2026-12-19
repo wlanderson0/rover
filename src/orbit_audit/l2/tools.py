@@ -1009,20 +1009,21 @@ class Tools:
                    "revision is sent to the user only if it adds a model they have not "
                    "approved")
             return "\n".join([f"Recorded version {version} of your plan ({why}).", *warning])
-        # The user decides before the plan holds; the audit's clock stops meanwhile.
-        self._waiting_notice(version)
+        # The user decides before the plan holds; the audit's clock stops meanwhile. (In a
+        # steered audit the plan goes to the mailbox too, which is read while it waits.)
         we_paused = self.audit.paused_since is None
         if we_paused:
             self.audit.pause()
         try:
             answer = approval_.decide(self.approve, self.plan_text(row))
         finally:
-            if we_paused:
-                self.audit.resume()
+            steering = self.audit.steering
+            if we_paused and not (steering is not None and steering.paused):
+                self.audit.resume()  # a pause request sent meanwhile holds on
         row["approval"] = answer
         self._save_plan(row)
         note = f"\nTheir note: {answer['note']}" if answer["note"] else ""
-        if answer["answer"] == "stop":
+        if answer["answer"] == "stop" and not (answer.get("via") == "audit" and self.audit.halted):
             self.audit.interrupt(f"stopped by the user at version {version} of L2's plan")
             raise Refused(f"The user stopped the audit at version {version} of your plan. No "
                           f"experiment runs: conclude now.{note}")
@@ -1038,19 +1039,6 @@ class Tools:
                           + "".join("\n" + w for w in warning))
         return "\n".join([f"The user approved version {version} of your plan.{note}",
                           *warning])
-
-    def _waiting_notice(self, version: int) -> None:
-        """In a steered audit, say in the outbox that the audit waits for the user in its
-        terminal: the mailbox is not read until they answer."""
-        steering = self.audit.steering
-        if steering is None:
-            return
-        try:
-            steering.reply(f"(From the audit, not L2.) Version {version} of L2's plan is "
-                           "waiting for approval in the terminal where the audit runs. "
-                           "Requests sent now are read once it is answered.")
-        except steer.Refusal:  # the mailbox is no longer read: nobody to tell
-            pass
 
     def _save_plan(self, row: dict[str, Any]) -> None:
         self.plan_versions.append(row)

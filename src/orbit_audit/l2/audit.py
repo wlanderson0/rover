@@ -713,8 +713,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     When L2 is a model and the audit can run experiments, its plan (``plan_audit``) goes
     to the user in this terminal before any experiment (``orbit_audit.l2.approval``);
     ``--approve-revisions`` sends every revision too, and ``--no-plan-approval`` sends
-    none. Without a terminal to answer in, the audit does not start unless approval is
-    off.
+    none. A steered audit also sends the plan to its mailbox, where it can be answered
+    from Cosmos or with ``python -m orbit_audit.l2.steer answer``; the first answer wins.
+    Without a terminal to answer in, an audit that is not steered does not start unless
+    approval is off.
 
     ``--continue`` starts a new audit from an earlier one (``Audit.create(carry=...)``),
     with ``--brief`` or, without it, the earlier audit's brief.
@@ -741,7 +743,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     from orbit_audit.l2 import agent
     from orbit_audit.l2 import steer as steer_
-    from orbit_audit.l2.approval import terminal_approver
+    from orbit_audit.l2.approval import steered_approver, terminal_approver
     from orbit_audit.l2.audit_report import write_report
     from orbit_audit.l2.fake import ANALYSIS, FULL, PROMPT, fake_model
     from orbit_audit.l2.progress import reporter
@@ -794,8 +796,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     approval.add_argument("--no-plan-approval", action="store_true",
                           help="do not send L2's plan to you for approval: experiments run "
                                "without it (for an unattended audit). By default an LLM L2's "
-                               "plan waits for your answer in this terminal before any "
-                               "experiment runs")
+                               "plan waits for your answer in this terminal (and, when "
+                               "steered, in its mailbox) before any experiment runs")
     approval.add_argument("--approve-revisions", action="store_true",
                           help="also send each revision of an approved plan to you (by "
                                "default a revision holds at once, so a running audit never "
@@ -851,10 +853,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.approve_revisions and not asks:
         parser.error("--approve-revisions needs an LLM L2 that runs experiments (not --fake "
                      "or --analysis-only): nobody else is asked to approve a plan")
-    if asks and not sys.stdin.isatty():  # before the sandbox is checked or anything is made
-        raise SystemExit("L2's plan is sent to you for approval in this terminal before any "
-                         "experiment, but there is no terminal to answer in: run the audit in "
-                         "one, or add --no-plan-approval")
     out = args.out or Path(f"logs/l2-audit/{time.strftime('%Y%m%d-%H%M%S')}"
                            + ("-analysis" if args.analysis_only else "")
                            + ("-continued" if args.carry else "")
@@ -863,6 +861,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         steering = steer_.configure(out, flag=args.steer)
     except steer_.SteerError as error:
         raise SystemExit(str(error)) from None
+    terminal = sys.stdin.isatty()
+    # Before the sandbox is checked or anything is made. A steered audit's plan also goes
+    # to its mailbox, so it can be answered from there.
+    if asks and not terminal and steering is None:
+        raise SystemExit("L2's plan is sent to you for approval in this terminal before any "
+                         "experiment, but there is no terminal to answer in: run the audit in "
+                         "one, steer it (--steer) and answer through its mailbox, or add "
+                         "--no-plan-approval")
     # Why this audit must report a sandbox, if it must: asked for outright, or steered
     # while L2 is a model, whose code could otherwise write the mailbox.
     required = ("COSMOS_REQUIRE_SANDBOX=1" if steer_.sandbox_required() else
@@ -921,8 +927,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         audit.steering = steer_.Steering(mailbox, audit, max_budget=limit,
                                          sandbox=audit.sandbox_report())
     shown: dict[str, Any] = {}
-    tools = Tools(audit, on_end=write_report,
-                  approve=terminal_approver(lambda: shown.get("status")) if asks else None,
+    approve = None
+    if asks and audit.steering is not None:
+        approve = steered_approver(audit.steering, terminal, lambda: shown.get("status"))
+    elif asks:
+        approve = terminal_approver(lambda: shown.get("status"))
+    tools = Tools(audit, on_end=write_report, approve=approve,
                   approve_revisions=args.approve_revisions)
     model = None if args.fake else args.model or agent.MODEL
     if model is not None:
@@ -934,7 +944,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                   "--no-sandbox" if args.no_sandbox else
                   "a scripted audit; --sandbox turns one on") + ").", flush=True)
         if tools.approve is not None:
-            print("L2's plan comes to you here for approval before its first experiment"
+            where = ("here" if audit.steering is None else
+                     "here and through the mailbox" if terminal else "through the mailbox")
+            print(f"L2's plan comes to you {where} for approval before its first experiment"
                   + (", and so does every revision" if tools.approve_revisions else "")
                   + " (--no-plan-approval turns this off).", flush=True)
     try:

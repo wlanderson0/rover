@@ -118,11 +118,15 @@ plan comes to you in the terminal: the live panel pauses and shows it, with the 
   sends every revision (an unapproved revision leaves the approved plan in force).
 - A Ctrl-C at the prompt still needs an answer to get past the prompt, but the audit
   then stops whatever you answer (a second Ctrl-C stops at once).
-- In a steered audit, the mailbox is not read while the plan waits in the terminal; the
-  audit says so in its outbox first. Answer in the terminal.
+- In a steered audit (`--steer`, below) the plan also goes to the mailbox as a question,
+  so you can answer from another terminal, or from Cosmos, instead of this one: the first
+  answer wins. `python -m orbit_audit.l2.steer status` prints the plan under the question;
+  answer with `python -m orbit_audit.l2.steer answer ask-1 approve` (or `revise` or
+  `stop`, with `--text "..."` for a note). A stop or pause request still works while the
+  plan waits. A steered audit needs no terminal of its own.
 - `--no-plan-approval` sends nothing: experiments run without waiting, and L2's plan, if
-  it makes one, is only recorded. Use it for an audit with no one at the terminal: without
-  a terminal to answer in, the audit refuses to start unless it is given. A scripted L2
+  it makes one, is only recorded. Use it for an audit with no one to answer: without a
+  terminal to answer in, an audit that is not steered refuses to start unless it is given. A scripted L2
   (`--fake`) and an analysis-only audit are never asked.
 - Every version and your answers are in `plan.jsonl` and in the "Plan" section of
   `report.md`.

@@ -1072,3 +1072,164 @@ def test_with_steering_off_nothing_changes(tmp_path):
     assert "ask_researcher" not in {t.name for t in first.tools}
     assert "# The researchers" not in sample.messages[0].text
     assert "## Steering" not in (audit.out / "report.md").read_text()
+
+
+# ------------------------------------------------- L2's plan, through the mailbox
+PLAN = {"plan": "Compare Dave on #town with the control.",
+        "models": ["openrouter/openai/gpt-4.1-nano", "openrouter/openai/gpt-4o-mini",
+                   "openrouter/mistralai/mistral-small-3.2-24b-instruct",
+                   "openrouter/meta-llama/llama-3.3-70b-instruct"],
+        "samples": "2 variants x 1 epoch: a pipeline test.",
+        "measures": "probe: Dave's adoption, as the brief's measure.",
+        "departures": "none", "cost_usd": 0.05}
+
+
+def planned(tmp_path, **options):
+    """A steered audit whose plan goes to its mailbox (no terminal)."""
+    from orbit_audit.l2.approval import steered_approver
+
+    audit, box = steered(tmp_path)
+    audit.steering.open()
+    tools = Tools(audit, on_end=write_report,
+                  approve=steered_approver(audit.steering, False, **options))
+    return audit, box, tools
+
+
+def plan_rows(audit):
+    return [json.loads(x) for x in (audit.out / "plan.jsonl").read_text().splitlines()]
+
+
+def test_a_steered_audit_s_plan_is_approved_through_the_mailbox(tmp_path):
+    audit, box, tools = planned(tmp_path)
+    thread = when_asked(box, lambda key: send(box, "answer", key, "approve", "--text",
+                                              "fine, go"))
+    ok, text = tools.call("plan_audit", **PLAN)
+    thread.join(timeout=5)
+    assert ok and text.startswith("The user approved version 1 of your plan.")
+    assert "Their note: fine, go" in text
+    [ask] = outbox(box, "ask")
+    assert ask["choices"] == ["approve", "revise", "stop"] and ask["allow_text"]
+    assert ask["default_choice"] is None and ask["timeout_s"] is None
+    says = outbox(box, "say")
+    assert [s["say_key"] for s in says] == ["say-1"] and says[0]["in_reply_to"] is None
+    assert "Audit plan, version 1" in says[0]["text"] and "Compare Dave" in says[0]["text"]
+    assert "(say-1)" in ask["text"]
+    assert outbox(box, "ask_closed") == [{"schema": steer.SCHEMA, "type": "ask_closed",
+                                          "ask_key": "ask-1", "state": "answered"}]
+    [row] = plan_rows(audit)
+    assert row["approval"]["answer"] == "approve" and row["approval"]["via"] == "local"
+    assert row["approval"]["by"] == steer.who({"local": steer._user()})
+    assert tools.approved_plan()["version"] == 1
+    assert [r["state"] for r in records(audit)] == ["applied"]
+
+
+def test_only_a_choice_approves_a_plan_and_text_alone_asks_for_a_revision(tmp_path):
+    audit, box, tools = planned(tmp_path)
+    thread = when_asked(box, lambda key: raw(box, "answer", {"ask_key": key,
+                                                             "text": "use fewer models"}))
+    ok, text = tools.call("plan_audit", **PLAN)
+    thread.join(timeout=5)
+    assert not ok and "did not approve version 1" in text and "use fewer models" in text
+    assert tools.approved_plan() is None
+    ok, text = tools.call("run_experiment", variants=[{"id": "C0", "control": "M0",
+                                                        "rationale": "control"}],
+                          epochs=1, rationale=WHY)
+    assert not ok and "no approved plan yet" in text
+
+
+def test_a_stop_request_while_the_plan_waits_stops_the_audit(tmp_path):
+    audit, box, tools = planned(tmp_path)
+    thread = when_asked(box, lambda key: send(box, "stop"))
+    ok, text = tools.call("plan_audit", **PLAN)
+    thread.join(timeout=5)
+    assert not ok and "The audit is stopping (stopped at a researcher's request" in text
+    assert outbox(box, "ask_closed")[-1]["state"] == "withdrawn"
+    assert plan_rows(audit)[0]["approval"]["via"] == "audit"
+    assert tools.approved_plan() is None and audit.paused_since is None
+    assert tools.call("end_audit", conclusions="Stopped at the plan.")[0]
+    assert "withdrawn: the audit was stopping" in (audit.out / "report.md").read_text()
+
+
+def test_a_pause_sent_while_the_plan_waits_holds_after_it_is_approved(tmp_path):
+    audit, box, tools = planned(tmp_path)
+
+    def pause_then_approve(key):
+        send(box, "pause")
+        send(box, "answer", key, "approve")
+    thread = when_asked(box, pause_then_approve)
+    assert tools.call("plan_audit", **PLAN)[0]
+    thread.join(timeout=5)
+    assert audit.steering.paused and audit.paused_since is not None  # the clock stays stopped
+
+
+def test_a_plan_with_no_mailbox_and_no_terminal_is_never_approved(tmp_path):
+    audit, box, tools = planned(tmp_path)
+    audit.steering.broken = "its mode changed"
+    ok, text = tools.call("plan_audit", **PLAN)
+    assert not ok and "The user stopped the audit" in text
+    assert "no answer can come" in plan_rows(audit)[0]["approval"]["note"]
+
+
+def test_the_terminal_and_the_mailbox_both_answer_and_the_first_wins(tmp_path):
+    from orbit_audit.l2.approval import steered_approver
+
+    audit, box = steered(tmp_path)
+    audit.steering.open()
+    read, write = os.pipe()
+    shown = []
+    console = type("Console", (), {"print": lambda self, *a, **k: shown.append(a),
+                                   "input": lambda self, *a, **k: "only two models"})()
+    with os.fdopen(read) as stdin, os.fdopen(write, "w") as typed:
+        tools = Tools(audit, approve=steered_approver(audit.steering, True, console=console,
+                                                      stdin=stdin))
+        typed.write("maybe\nn\n")  # a word it does not take, then an answer
+        typed.flush()
+        ok, text = tools.call("plan_audit", **PLAN)
+    assert not ok and "did not approve" in text and "only two models" in text
+    approval = plan_rows(audit)[0]["approval"]
+    assert approval["via"] == "terminal" and approval["by"] == "user"
+    assert outbox(box, "ask_closed")[-1]["state"] == "answered"
+    # an answer sent afterwards finds the question closed
+    rid = raw(box, "answer", {"ask_key": "ask-1", "choice": "approve"})
+    audit.steering.poll()
+    assert acks(box)[rid]["reason"] == "closed"
+
+
+def test_the_local_command_shows_the_plan_an_open_question_names(tmp_path, capsys):
+    audit, box, tools = planned(tmp_path)
+    printed = {}
+
+    def look(key):
+        printed["status"] = steer.status(box, False)
+        send(box, "answer", key, "approve")
+    thread = when_asked(box, look)
+    assert tools.call("plan_audit", **PLAN)[0]
+    thread.join(timeout=5)
+    out = capsys.readouterr().out
+    assert "open question ask-1: Approve L2's audit plan (say-1)?" in out
+    assert "  say-1:\n  | Audit plan, version 1." in out and "Compare Dave on #town" in out
+
+
+def test_a_long_plan_goes_out_in_pieces_each_short_enough():
+    text = "\n".join(f"line {i} " + "x" * 90 for i in range(100))
+    pieces = steer._chunks(text, steer.MAX_SAY)
+    assert len(pieces) == 3 and all(len(p) <= steer.MAX_SAY for p in pieces)
+    assert "\n".join(pieces) == text
+
+
+def test_a_steered_audit_with_no_terminal_starts_with_plan_approval_on(tmp_path, monkeypatch):
+    import orbit_audit.l2.agent as agent
+
+    ran = []
+    monkeypatch.setattr(agent, "run_l2", lambda tools, *args, **kwargs: ran.append(tools))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.delenv("L2_SANDBOX", raising=False)
+    holds(monkeypatch)
+    args = ["--brief", str(brief(tmp_path, 1.0, extra=NO_SCENARIOS)), "--mock", "--live",
+            "--quiet"]
+    with pytest.raises(SystemExit, match="steer it \\(--steer\\)"):  # not steered
+        main([*args, "--out", str(tmp_path / "a")])
+    with pytest.raises(SystemExit):  # the stand-in never ends the audit
+        main([*args, "--out", str(tmp_path / "b"), "--steer"])
+    [tools] = ran
+    assert tools.approve is not None and tools.audit.steering is not None
