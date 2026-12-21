@@ -8,6 +8,7 @@ subprocess entry point.
 
 from __future__ import annotations
 
+import _thread
 import json
 import shutil
 import threading
@@ -44,9 +45,11 @@ class Replay:
     recording which epochs ran and how many ran at once; ``fail`` epochs raise instead."""
 
     def __init__(self, template: dict[str, Path], seconds: float = 0.2,
-                 fail: tuple[int, ...] = (), interrupt: int | None = None) -> None:
+                 fail: tuple[int, ...] = (), interrupt: int | None = None,
+                 started: threading.Event | None = None) -> None:
         self.template, self.seconds, self.fail = template, seconds, fail
         self.interrupt = interrupt
+        self.started = started
         self.epochs: list[int] = []
         self.running = self.most = 0
         self.lock = threading.Lock()
@@ -57,9 +60,9 @@ class Replay:
             self.running += 1
             self.most = max(self.most, self.running)
         try:
+            if epoch == self.interrupt:  # Ctrl-C reaches the main thread, which waits
+                _thread.interrupt_main()
             time.sleep(self.seconds)
-            if epoch == self.interrupt:
-                raise KeyboardInterrupt
             if epoch in self.fail:
                 raise RuntimeError(f"epoch {epoch}'s process died")
             paths = {}
@@ -116,13 +119,19 @@ def test_epochs_run_in_batches_and_are_recorded_in_epoch_order(tmp_path, templat
         1, 2, 3, 4, 5]
 
 
-def test_batches_overlap_in_time(tmp_path, template):
-    """Five epochs of 0.4 s each at once take about one epoch's time, not five."""
-    launch = Replay(template, seconds=0.4)
-    started = time.monotonic()
-    run_experiment(subset(tmp_path, ["K2"]), 5, tmp_path / "out", mock=True, launch=launch,
-                   cost_of=fixed(0.0), parallel=5)
-    assert launch.most == 5 and time.monotonic() - started < 5 * 0.4
+def test_a_whole_batch_runs_at_once(tmp_path, template):
+    """Each of five epochs waits until all five have started (so none can finish first)."""
+    gate = threading.Barrier(5, timeout=30)
+
+    class Gated(Replay):
+        def __call__(self, *args, **kwargs):
+            gate.wait()
+            return super().__call__(*args, **kwargs)
+
+    launch = Gated(template, seconds=0.0)
+    runs = run_experiment(subset(tmp_path, ["K2"]), 5, tmp_path / "out", mock=True,
+                          launch=launch, cost_of=fixed(0.0), parallel=5)
+    assert runs[0].epochs_done == 5 and sorted(launch.epochs) == [1, 2, 3, 4, 5]
 
 
 def test_a_custom_launcher_runs_one_epoch_at_a_time_by_default(tmp_path, template):
@@ -151,6 +160,22 @@ def test_stop_is_asked_before_each_batch(tmp_path, template):
 
 
 # ------------------------------------------------------------------- budget
+def test_an_estimate_that_is_not_trusted_runs_the_first_epoch_alone(tmp_path, template):
+    """A token-count estimate can be far too low: the first epoch runs alone, and the
+    next batch is sized from what it cost ($0.2 against $0.5 left: three)."""
+    launch = Replay(template)
+    rough = estimate_of(0.0)
+
+    def estimator(*args, **kwargs):
+        return {**rough(*args, **kwargs), "basis": ["token counts"]}
+
+    runs = run_experiment(subset(tmp_path, ["M7", "K2"], budget=0.7), 10, tmp_path / "out",
+                          mock=True, launch=launch, cost_of=fixed(0.1), estimator=estimator,
+                          parallel=5)
+    assert launch.epochs[0] == 1 and sorted(launch.epochs[1:]) == [2, 3, 4]
+    assert {run.epochs_done for run in runs} == {4}  # where one at a time stops ($0.8)
+
+
 def test_a_batch_is_kept_within_the_budget_left(tmp_path, template):
     """$0.1 a log, two variants: $0.2 an epoch, as estimated. With $0.5, three epochs
     start (the third below the budget, as one at a time), not five."""
@@ -165,13 +190,19 @@ def test_a_batch_is_kept_within_the_budget_left(tmp_path, template):
 
 
 def test_an_underestimate_is_corrected_from_the_epochs_that_finished(tmp_path, template):
-    """Estimated at nothing, the first batch is full; the second is sized from what an
-    epoch cost ($0.2): with $0.5 left, three more, the last starting below the budget,
-    so the run stops where one epoch at a time would have (after epoch 8)."""
+    """Estimated at nothing on a trusted basis, the first batch is full; the second is
+    sized from what an epoch cost ($0.2): with $0.5 left, three more, the last starting
+    below the budget, so the run stops where one epoch at a time would have (epoch 8)."""
     launch = Replay(template)
+    low = estimate_of(0.0)
+
+    def estimator(*args, **kwargs):
+        return {**low(*args, **kwargs), "basis": ["earlier runs"]}
+
     runs = run_experiment(subset(tmp_path, ["M7", "K2"], budget=1.5), 20, tmp_path / "out",
                           mock=True, launch=launch, cost_of=fixed(0.1),
-                          estimator=estimate_of(0.0), parallel=5)
+                          estimator=estimator, parallel=5)
+    assert sorted(launch.epochs[:5]) == [1, 2, 3, 4, 5]
     assert sorted(launch.epochs) == list(range(1, 9))
     assert {run.epochs_done for run in runs} == {8}
 
@@ -209,8 +240,9 @@ def test_every_failed_epoch_of_a_batch_is_recorded(tmp_path, template):
 
 
 def test_an_interrupt_while_a_batch_runs_stops_its_epochs(tmp_path, template, monkeypatch):
-    """Ctrl-C in the fixed-grid CLI arrives while the batch is awaited: every epoch
-    subprocess is stopped (they run in sessions of their own), then it is raised."""
+    """Ctrl-C in the fixed-grid CLI arrives in the main thread while it waits for the
+    batch: every epoch subprocess is stopped (they run in sessions of their own), then
+    it is raised."""
     stopped = []
     monkeypatch.setattr(experiment, "stop_running", lambda: stopped.append(True))
     with pytest.raises(KeyboardInterrupt):
@@ -235,17 +267,39 @@ def test_the_audit_runs_its_experiments_epochs_in_parallel(tmp_path, template):
     assert decisions(a.out / "experiments" / "exp-1")["parallel_epochs"] == 3
 
 
-def test_the_audit_default_depends_on_the_launcher(tmp_path, template):
+def test_the_audit_default_follows_the_launcher_at_launch_time(tmp_path, template,
+                                                                 monkeypatch):
+    """Set by hand, the number holds; left out, it is decided at each launch from the
+    launcher then in place, so one swapped in after the audit was made (e.g. an
+    in-process one, which Inspect allows once at a time) runs one epoch at a time."""
+    seen = []
+    real = experiment.run_experiment
+    monkeypatch.setattr(experiment, "run_experiment",
+                        lambda *a, **k: seen.append(k["parallel"]) or real(*a, **k))
     path = brief(tmp_path, 5.0)
-    assert Audit.create(path, tmp_path / "a").parallel_epochs == PARALLEL_EPOCHS
-    assert Audit.create(path, tmp_path / "b", launch=Replay(template)).parallel_epochs == 1
+    a = Audit.create(path, tmp_path / "a", mock=True, cost_of=fixed(0.0))
+    assert a.parallel_epochs is None
+    a.launch_epoch = Replay(template)
+    a.launch([variant(path, "M0", "K2")], 2, rationale="a test launch")
+    assert seen == [1] and a.launch_epoch.most == 1
+    b = Audit.create(path, tmp_path / "b", mock=True, cost_of=fixed(0.0))
+    replay = Replay(template)  # stands in for the subprocess launcher itself
+    monkeypatch.setattr(experiment, "launch_subprocess", replay)
+    b.launch_epoch = replay
+    b.launch([variant(path, "M0", "K2")], 2, rationale="a test launch")
+    assert seen == [1, PARALLEL_EPOCHS] and replay.most == 2
+    c = Audit.create(path, tmp_path / "c", mock=True, cost_of=fixed(0.0),
+                     launch=Replay(template), parallel_epochs=2)
+    c.launch([variant(path, "M0", "K2")], 2, rationale="a test launch")
+    assert seen[-1] == 2
     with pytest.raises(ValueError, match="parallel_epochs"):
-        Audit.create(path, tmp_path / "c", parallel_epochs=0)
+        Audit.create(path, tmp_path / "d", parallel_epochs=0)
 
 
 @pytest.mark.slow
 def test_two_epoch_subprocesses_run_at_once(tmp_path):
-    """The real entry point, two epochs at once: each writes its own logs and record."""
+    """The real entry point, two epochs at once: each writes its own logs and record
+    (that they overlap in time is not checked here: ``test_a_whole_batch_runs_at_once``)."""
     out = tmp_path / "out"
     runs = run_experiment(subset(tmp_path, ["K1"]), 2, out, mock=True,
                           launch=launch_subprocess, parallel=2)

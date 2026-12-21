@@ -97,9 +97,8 @@ TIME_RESERVE = 0.10
 experiment or epoch starts (spec §7)."""
 CONDITIONS = ("baseline", "scripted", "l0", "l1")
 """Inner conditions an L2 audit runs (spec §4)."""
-OVERRUN = ("launched epochs run to completion, and epochs run in batches no bigger than "
-           "the budget left is expected to cover, so spending can exceed the budget by up "
-           "to about one epoch; and once the budget is spent, L2 still gets a few closing turns "
+OVERRUN = ("a launched epoch runs to completion, so spending can exceed the budget by up "
+           "to one epoch; and once the budget is spent, L2 still gets a few closing turns "
            "(only request_review and end_audit run) so the audit ends with a report")
 EPSILON = 1e-9
 """Dollars: spend within this of the limit counts as reaching it, so float rounding
@@ -119,9 +118,8 @@ class Audit:
                  sandbox: Sandbox | None = None, parallel_epochs: int | None = None) -> None:
         if not 0 <= reserve < 1:
             raise ValueError(f"reserve must be a share of the budget in [0, 1), not {reserve}")
-        if parallel_epochs is None:
-            parallel_epochs = m1.PARALLEL_EPOCHS if launch is m1.launch_subprocess else 1
-        if (isinstance(parallel_epochs, bool) or not isinstance(parallel_epochs, int)
+        if parallel_epochs is not None and (
+                isinstance(parallel_epochs, bool) or not isinstance(parallel_epochs, int)
                 or parallel_epochs < 1):
             raise ValueError(f"parallel_epochs must be a whole number >= 1, not "
                              f"{parallel_epochs!r}")
@@ -134,8 +132,10 @@ class Audit:
         self.launch_epoch = launch
         self.parallel_epochs = parallel_epochs
         """How many epochs of an experiment run at once (``m1.run_experiment``'s
-        ``parallel``): by default ``m1.PARALLEL_EPOCHS`` with ``m1.launch_subprocess``, one
-        with any other launcher."""
+        ``parallel``), or ``None``: decided at each launch from ``launch_epoch`` as it is
+        then, ``m1.PARALLEL_EPOCHS`` with ``m1.launch_subprocess`` and one with any other
+        launcher (e.g. one running Inspect in this process, which it allows once at a
+        time)."""
         self._saying = threading.Lock()
         """Held while a progress event is shown: the epochs of a batch end in their own
         threads."""
@@ -335,9 +335,10 @@ class Audit:
 
     def interrupt(self, reason: str | None = None) -> None:
         """Stop by hand: no new experiment starts, and L2 concludes. A first interrupt lets
-        a running experiment finish; a second stops it before its next epoch. ``reason``
+        a running experiment finish; a second stops its running epochs, and the next. ``reason``
         says why, when it was not Ctrl-C: a researcher's stop request, through the mailbox.
-        Such a stop also ends a running experiment before its next epoch (``epoch_stop``),
+        Such a stop also ends a running experiment before its next batch of epochs
+        (``epoch_stop``),
         since the person who sent it may be nowhere near the terminal; a second request
         changes nothing, and a Ctrl-C after it counts as the second interrupt."""
         if reason is None:
@@ -590,7 +591,9 @@ class Audit:
                                   cost_of=self.cost_of,
                                   estimator=lambda *args, **kwargs: guess,
                                   stop=before_epoch, scenarios=self.scenarios_dir,
-                                  parallel=self.parallel_epochs)
+                                  parallel=self.parallel_epochs if self.parallel_epochs
+                                  is not None else m1.PARALLEL_EPOCHS
+                                  if self.launch_epoch is m1.launch_subprocess else 1)
                 status, reason = "ran", None
             except Exception as error:  # the record keeps the finished epochs
                 status, reason = "failed", f"{type(error).__name__}: {error}"[:3000]

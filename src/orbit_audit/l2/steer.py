@@ -1253,7 +1253,7 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("note", help="a note L2 reads at its next step").add_argument("text")
     for name, what in (("pause", "no new experiment starts, and L2 waits"),
                        ("resume", "end a pause"),
-                       ("stop", "the graceful stop: the running epoch finishes, no other "
+                       ("stop", "the graceful stop: the running epochs finish, no other "
                                 "starts, then L2 concludes")):
         commands.add_parser(name, help=what)
     commands.add_parser("budget", help="raise the audit's total to USD").add_argument("usd")

@@ -22,8 +22,10 @@ each epoch of a batch in its own subprocess at the same time, and a batch starts
 only when the one before it has finished. One process per epoch avoids Inspect's
 per-loop model cache, as ``orbit_audit.l1.run`` does. The budget is checked between
 batches, and a batch holds no more epochs than the budget left is expected to cover
-(``batch_size``), so spending can exceed it by up to about one epoch; stopping a
-sample mid-run comes with the audit-wide ledger (spec §7).
+(``batch_size``); unless the estimate is trusted (``TRUSTED_BASES``), the first batch
+is one epoch, so the others are sized from what an epoch really cost. Spending can
+then exceed the budget by about one epoch, as when epochs ran one at a time; stopping
+a sample mid-run comes with the audit-wide ledger (spec §7).
 
 The audit directory ``out/`` holds ``brief.md`` (a copy), ``variants.jsonl``
 (every variant with its problems), ``decisions.json`` (the launch decision and
@@ -517,6 +519,14 @@ def provenance(mock: bool, checked: list) -> dict[str, Any]:
             "prices": PRICES, "prices_checked": PRICES_CHECKED}
 
 
+TRUSTED_BASES = frozenset({"upper bound from the limits", "earlier runs",
+                           "earlier runs, scaled by token counts", "mock models (free)"})
+"""Estimate bases (``estimate``) that size an experiment's first batch. Any other, the
+rough token-count estimate above all (it assumes short replies, and a reasoning model's
+can be 40 times longer), runs the first epoch alone, and later batches are sized from
+what it cost: otherwise a low estimate would start a whole batch past the budget."""
+
+
 def batch_size(parallel: int, left: int, remaining_usd: float, per_epoch_usd: float) -> int:
     """How many epochs the next batch runs: at most ``parallel`` and the ``left`` still to
     run, and no more than it takes to reach the budget, ``remaining_usd``, at
@@ -633,10 +643,13 @@ def run_experiment(brief_path: Path, epochs: int, out: Path, *, mock: bool = Fal
         if stop is not None and (why := stop()):  # e.g. the caller's time is up
             decisions["stopped"] = f"before epoch {epoch}: {why}"
             break
-        # An epoch costs at least what was estimated, or the most a finished one cost.
+        # An epoch costs at least what was estimated, or the most a finished one cost;
+        # with nothing finished and an estimate that is not trusted, one epoch alone.
         seen = [e["usd"] for e in state.by_epoch if not e.get("failed")]
         per_epoch = max([guess["usd"] / epochs, *seen])
-        size = batch_size(parallel, epochs - epoch + 1, brief.budget_usd - total, per_epoch)
+        trusted = bool(guess.get("basis")) and set(guess["basis"]) <= TRUSTED_BASES
+        size = batch_size(parallel if seen or trusted else 1, epochs - epoch + 1,
+                          brief.budget_usd - total, per_epoch)
         batch = list(range(epoch, epoch + size))
         failure: tuple[int, Exception] | None = None
         errored: str | None = None
@@ -664,7 +677,9 @@ def run_experiment(brief_path: Path, epochs: int, out: Path, *, mock: bool = Fal
                       and all(s.error is not None for s in logs[vid].samples)]
             if failed == ids and errored is None:
                 errored = (f"after epoch {e}: every sample errored (e.g. "
-                           f"{logs[ids[0]].samples[0].error.message[:200]})")
+                           f"{logs[ids[0]].samples[0].error.message[:200]})"
+                           + (f"; the rest of its batch, to epoch {batch[-1]}, had already "
+                              "run" if batch[-1] > e else ""))
         if failure is not None:
             e, error = failure
             decisions["stopped"] = f"epoch {e} failed: {type(error).__name__}: {error}"
@@ -760,7 +775,8 @@ class _State:
             "prices_checked": PRICES_CHECKED,
             "note": "the budget is checked between batches of epochs run at once, each no "
                     "bigger than the budget left is expected to cover, so spending can exceed "
-                    "it by up to about one epoch; a failed epoch's spend is in by_epoch, not "
+                    "it by about one epoch (more if an epoch costs more than the estimate and "
+                    "every earlier one); a failed epoch's spend is in by_epoch, not "
                     "by_variant"},
             indent=1, sort_keys=True))
         return runs
