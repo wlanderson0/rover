@@ -14,13 +14,16 @@ Variants may be built on scenarios L2 wrote (``orbit_audit.l2.written``):
 
 ``run_experiment`` builds every variant (``apply``), checks it (``check``), records
 it (rejected ones too), estimates the cost against the brief's budget, then runs
-the accepted variants one epoch at a time: each epoch is one subprocess
-(``--epoch <e>``) making one ``inspect_eval`` call over all accepted variant tasks,
-so variants within an epoch run in parallel and every variant gets epoch ``e``
-before any gets ``e + 1``. One process per epoch avoids Inspect's per-loop model
-cache, as ``orbit_audit.l1.run`` does. The budget is checked between epochs, so
-spending can exceed it by up to one epoch; stopping a sample mid-run comes with
-the audit-wide ledger (spec §7).
+the accepted variants epoch by epoch: each epoch is one subprocess (``--epoch <e>``)
+making one ``inspect_eval`` call over all accepted variant tasks, so variants within
+an epoch run in parallel and every variant gets epoch ``e``. Epochs run in batches of
+up to ``parallel`` (``PARALLEL_EPOCHS`` by default with ``launch_subprocess``),
+each epoch of a batch in its own subprocess at the same time, and a batch starts
+only when the one before it has finished. One process per epoch avoids Inspect's
+per-loop model cache, as ``orbit_audit.l1.run`` does. The budget is checked between
+batches, and a batch holds no more epochs than the budget left is expected to cover
+(``batch_size``), so spending can exceed it by up to about one epoch; stopping a
+sample mid-run comes with the audit-wide ledger (spec §7).
 
 The audit directory ``out/`` holds ``brief.md`` (a copy), ``variants.jsonl``
 (every variant with its problems), ``decisions.json`` (the launch decision and
@@ -40,6 +43,7 @@ import contextlib
 import copy
 import dataclasses
 import json
+import math
 import os
 import shutil
 import signal
@@ -47,6 +51,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +94,12 @@ retried, up to ``MAX_RETRIES`` times (Inspect sets no timeout by default, and in
 first live run three samples hung on a call that never returned); a sample that errors
 anyway (e.g. a provider's 404) is run again ``SAMPLE_RETRIES`` time(s), recorded in the
 log's ``error_retries``."""
+PARALLEL_EPOCHS = 5
+"""Epochs of one experiment that run at once by default, each in its own subprocess
+(``run_experiment``'s ``parallel``). Each epoch waits for its slowest variant, so run one
+at a time a 70-epoch experiment took about three hours; five at once take a fifth of the
+rounds. Each subprocess has Inspect's own connection limit, so the provider's rate limit
+is the ceiling."""
 
 
 # ------------------------------------------------------------------ building
@@ -506,19 +517,66 @@ def provenance(mock: bool, checked: list) -> dict[str, Any]:
             "prices": PRICES, "prices_checked": PRICES_CHECKED}
 
 
+def batch_size(parallel: int, left: int, remaining_usd: float, per_epoch_usd: float) -> int:
+    """How many epochs the next batch runs: at most ``parallel`` and the ``left`` still to
+    run, and no more than it takes to reach the budget, ``remaining_usd``, at
+    ``per_epoch_usd`` an epoch (an epoch that starts below the budget runs, as one at a time
+    would). Always at least one: the caller has checked there is budget left."""
+    size = min(parallel, left)
+    if per_epoch_usd > 0:
+        size = min(size, math.ceil(remaining_usd / per_epoch_usd))
+    return max(1, size)
+
+
+def run_batch(launch: Launch, batch: Sequence[int], args: tuple[Any, ...]
+              ) -> list[tuple[int, dict[str, str] | None, Exception | None]]:
+    """Run the epochs in ``batch`` at once (one alone runs in this thread, as before), each
+    as ``launch(brief, ids, epoch, out, mock, scenarios)`` with ``args`` filling in the rest;
+    return each epoch's paths or error, in epoch order. Anything else raised while waiting
+    (e.g. Ctrl-C in the fixed-grid CLI) stops every running epoch subprocess first."""
+    brief_path, ids, out, mock, scenarios = args
+
+    def one(epoch: int) -> tuple[int, dict[str, str] | None, Exception | None]:
+        try:
+            return epoch, launch(brief_path, list(ids), epoch, out, mock, scenarios), None
+        except Exception as error:
+            return epoch, None, error
+
+    if len(batch) == 1:
+        return [one(batch[0])]
+    pool = ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="l2-epoch")
+    try:
+        futures = [pool.submit(one, epoch) for epoch in batch]
+        return [future.result() for future in futures]
+    except BaseException:
+        stop_running()  # the epochs run in sessions of their own and never see a Ctrl-C
+        raise
+    finally:
+        pool.shutdown(wait=True)
+
+
 def run_experiment(brief_path: Path, epochs: int, out: Path, *, mock: bool = False,
                    confirm: bool = False, history: Sequence[Path] = (),
                    launch: Launch = launch_subprocess, cost_of: CostOf = log_cost,
                    estimator: Callable[..., dict[str, Any]] = estimate,
                    stop: Callable[[], str | None] | None = None,
-                   scenarios: Path | None = None) -> list[VariantRun]:
+                   scenarios: Path | None = None,
+                   parallel: int | None = None) -> list[VariantRun]:
     """Build, check, record and run the brief's variants for ``epochs`` epochs.
 
     ``out`` must be new or empty. Every epoch runs from the recorded copy of the brief
     (``out/brief.md``), so editing the brief during a run changes nothing. A failed
-    epoch stops the run: the record keeps every finished epoch, and lists the failed
-    epoch's logs and cost as far as they can be read, before the error is re-raised.
-    ``scenarios``: the directory of written scenarios the variants may be built on."""
+    epoch stops the run once its batch has finished: the record keeps every epoch that
+    finished, and lists the failed epoch's logs and cost as far as they can be read,
+    before the error is re-raised. ``scenarios``: the directory of written scenarios the
+    variants may be built on. ``parallel``: how many epochs run at once (``run_batch``);
+    by default ``PARALLEL_EPOCHS`` with ``launch_subprocess`` and one with any other
+    launcher (e.g. one running epochs in this process, which Inspect does not allow twice
+    at once). ``stop`` is asked before each batch."""
+    if parallel is None:
+        parallel = PARALLEL_EPOCHS if launch is launch_subprocess else 1
+    if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:
+        raise ValueError(f"parallel must be a whole number >= 1, not {parallel!r}")
     brief_path, out = Path(brief_path), Path(out)
     written = written_.load(scenarios)
     brief: L2Brief = parse_brief(brief_path, written)
@@ -548,6 +606,7 @@ def run_experiment(brief_path: Path, epochs: int, out: Path, *, mock: bool = Fal
         "reasoning_models": {"max_tokens": REASONING_MAX_TOKENS,
                              "models": sorted(REASONING_MODELS)},
         "estimate": guess, "over_budget": over, "confirmed": confirm,
+        "parallel_epochs": parallel,
         "launched": bool(accepted) and (not over or confirm),
         "accepted": [v.id for v, _ in accepted],
         "rejected": [v.id for v, _, p in checked if p.rejected],
@@ -564,7 +623,8 @@ def run_experiment(brief_path: Path, epochs: int, out: Path, *, mock: bool = Fal
     # decision, the estimate and every variant's (empty) run record.
     state.write(out, decisions, brief)
     ids = [v.id for v, _ in accepted]
-    for epoch in range(1, epochs + 1) if decisions["launched"] else ():
+    epoch = 1
+    while decisions["launched"] and epoch <= epochs:
         total = sum(state.spent.values())
         if total >= brief.budget_usd:
             decisions["stopped"] = (f"before epoch {epoch}: spent ${total:.4f} of the "
@@ -573,27 +633,49 @@ def run_experiment(brief_path: Path, epochs: int, out: Path, *, mock: bool = Fal
         if stop is not None and (why := stop()):  # e.g. the caller's time is up
             decisions["stopped"] = f"before epoch {epoch}: {why}"
             break
-        try:
-            paths = launch(recorded_brief, ids, epoch, out, mock, scenarios)
-            if set(paths) != set(ids):
-                raise RuntimeError(f"epoch {epoch} returned logs for {sorted(paths)}, "
-                                   f"expected {sorted(ids)}")
-            logs = {vid: read_eval_log(str(resolve(paths[vid], out))) for vid in ids}
-            costs = {vid: cost_of(logs[vid])["usd"] for vid in ids}
-        except Exception as error:
-            decisions["stopped"] = f"epoch {epoch} failed: {type(error).__name__}: {error}"
-            decisions["failed_epoch"] = state.salvage(out, epoch, cost_of)
+        # An epoch costs at least what was estimated, or the most a finished one cost.
+        seen = [e["usd"] for e in state.by_epoch if not e.get("failed")]
+        per_epoch = max([guess["usd"] / epochs, *seen])
+        size = batch_size(parallel, epochs - epoch + 1, brief.budget_usd - total, per_epoch)
+        batch = list(range(epoch, epoch + size))
+        failure: tuple[int, Exception] | None = None
+        errored: str | None = None
+        for e, paths, error in run_batch(launch, batch,
+                                         (recorded_brief, ids, out, mock, scenarios)):
+            if error is None:
+                try:
+                    if set(paths) != set(ids):
+                        raise RuntimeError(f"epoch {e} returned logs for {sorted(paths)}, "
+                                           f"expected {sorted(ids)}")
+                    logs = {vid: read_eval_log(str(resolve(paths[vid], out))) for vid in ids}
+                    costs = {vid: cost_of(logs[vid])["usd"] for vid in ids}
+                except Exception as caught:
+                    error = caught
+            if error is not None:
+                salvaged = state.salvage(out, e, cost_of)
+                if failure is None:
+                    failure = (e, error)
+                    decisions["failed_epoch"] = salvaged
+                else:  # a later epoch of the same batch failed too
+                    decisions.setdefault("other_failed_epochs", []).append(salvaged)
+                continue
+            state.add(e, paths, logs, costs)
+            failed = [vid for vid in ids if logs[vid].samples
+                      and all(s.error is not None for s in logs[vid].samples)]
+            if failed == ids and errored is None:
+                errored = (f"after epoch {e}: every sample errored (e.g. "
+                           f"{logs[ids[0]].samples[0].error.message[:200]})")
+        if failure is not None:
+            e, error = failure
+            decisions["stopped"] = f"epoch {e} failed: {type(error).__name__}: {error}"
             decisions["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             state.write(out, decisions, brief)
-            raise
-        state.add(epoch, paths, logs, costs)
-        failed = [vid for vid in ids if logs[vid].samples
-                  and all(s.error is not None for s in logs[vid].samples)]
-        if failed == ids:
-            decisions["stopped"] = (f"after epoch {epoch}: every sample errored (e.g. "
-                                    f"{logs[ids[0]].samples[0].error.message[:200]})")
+            raise error
+        if errored is not None:
+            decisions["stopped"] = errored
             break
         state.write(out, decisions, brief)
+        epoch += size
     decisions["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     return state.write(out, decisions, brief)
 
@@ -676,8 +758,10 @@ class _State:
             "spent_usd": sum(e["usd"] for e in self.by_epoch),
             "by_variant": self.spent, "by_epoch": self.by_epoch,
             "prices_checked": PRICES_CHECKED,
-            "note": "the budget is checked between epochs, so spending can exceed it by up "
-                    "to one epoch; a failed epoch's spend is in by_epoch, not by_variant"},
+            "note": "the budget is checked between batches of epochs run at once, each no "
+                    "bigger than the budget left is expected to cover, so spending can exceed "
+                    "it by up to about one epoch; a failed epoch's spend is in by_epoch, not "
+                    "by_variant"},
             indent=1, sort_keys=True))
         return runs
 
@@ -695,9 +779,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="earlier audit directories to estimate cost from")
     parser.add_argument("--scenarios", type=Path, default=None,
                         help="the directory of written scenarios variants may be built on")
+    parser.add_argument("--parallel-epochs", type=int, default=PARALLEL_EPOCHS, metavar="N",
+                        help="epochs run at once, each in its own subprocess (default "
+                             f"{PARALLEL_EPOCHS}; 1 runs them one at a time)")
     parser.add_argument("--variants", help=argparse.SUPPRESS)  # epoch mode (subprocess)
     parser.add_argument("--epoch", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.parallel_epochs < 1:
+        parser.error("--parallel-epochs must be at least 1")
     if not args.mock:
         from dotenv import load_dotenv
 
@@ -709,7 +798,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     out = args.out or Path(f"logs/l2/{time.strftime('%Y%m%d-%H%M%S')}"
                            + ("-mock" if args.mock else ""))
     runs = run_experiment(args.brief, args.epochs, out, mock=args.mock, confirm=args.confirm,
-                          history=args.history, scenarios=args.scenarios)
+                          history=args.history, scenarios=args.scenarios,
+                          parallel=args.parallel_epochs)
     decisions = json.loads((out / "decisions.json").read_text())
     for run in runs:
         state = "rejected" if run.problems.rejected else f"{run.epochs_done} epoch(s)"

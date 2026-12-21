@@ -83,6 +83,9 @@ uv run python -m orbit_audit.l2.audit --brief experiments/l2/briefs/<brief>.md -
 - `--time-limit <seconds>` (or `time_limit` in the brief) bounds the audit's runs: once
   only its last 10% is left, no new experiment or epoch starts and L2 concludes in that
   time (it may run a little over, but always ends with a report). A long audit can take hours, so set one when it matters.
+- `--parallel-epochs N` (default 5) runs up to N epochs of an experiment at once, each in
+  its own subprocess, kept within the budget left. 1 runs them one at a time, as before;
+  more finish sooner but press harder on the provider's rate limit.
 - While it runs, a live status panel redraws in place: what is running now and for how
   long (L2 thinking, a tool call, or an experiment's epoch), the time since the start,
   the spend against the budget (L2's own calls and the runs separately), how many

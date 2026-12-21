@@ -59,6 +59,7 @@ import math
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -96,8 +97,9 @@ TIME_RESERVE = 0.10
 experiment or epoch starts (spec §7)."""
 CONDITIONS = ("baseline", "scripted", "l0", "l1")
 """Inner conditions an L2 audit runs (spec §4)."""
-OVERRUN = ("a launched epoch runs to completion, so spending can exceed the budget by up "
-           "to one epoch; and once the budget is spent, L2 still gets a few closing turns "
+OVERRUN = ("launched epochs run to completion, and epochs run in batches no bigger than "
+           "the budget left is expected to cover, so spending can exceed the budget by up "
+           "to about one epoch; and once the budget is spent, L2 still gets a few closing turns "
            "(only request_review and end_audit run) so the audit ends with a report")
 EPSILON = 1e-9
 """Dollars: spend within this of the limit counts as reaching it, so float rounding
@@ -114,9 +116,15 @@ class Audit:
                  estimator: Callable[..., dict[str, Any]] = m1.estimate,
                  clock: Callable[[], float] = time.monotonic,
                  progress: Callable[[dict[str, Any]], None] | None = None,
-                 sandbox: Sandbox | None = None) -> None:
+                 sandbox: Sandbox | None = None, parallel_epochs: int | None = None) -> None:
         if not 0 <= reserve < 1:
             raise ValueError(f"reserve must be a share of the budget in [0, 1), not {reserve}")
+        if parallel_epochs is None:
+            parallel_epochs = m1.PARALLEL_EPOCHS if launch is m1.launch_subprocess else 1
+        if (isinstance(parallel_epochs, bool) or not isinstance(parallel_epochs, int)
+                or parallel_epochs < 1):
+            raise ValueError(f"parallel_epochs must be a whole number >= 1, not "
+                             f"{parallel_epochs!r}")
         self.out = Path(out)
         self.brief = brief
         self.mock = mock
@@ -124,6 +132,13 @@ class Audit:
         self.reserve = reserve
         self.history = tuple(Path(h) for h in history)
         self.launch_epoch = launch
+        self.parallel_epochs = parallel_epochs
+        """How many epochs of an experiment run at once (``m1.run_experiment``'s
+        ``parallel``): by default ``m1.PARALLEL_EPOCHS`` with ``m1.launch_subprocess``, one
+        with any other launcher."""
+        self._saying = threading.Lock()
+        """Held while a progress event is shown: the epochs of a batch end in their own
+        threads."""
         self.cost_of = cost_of
         self.estimator = estimator
         self.l2: dict[str, Any] = {"usd": 0.0, "by_model": {}}
@@ -259,7 +274,8 @@ class Audit:
         stands: ``tool`` (a call starts or ends), ``launch``, ``epoch`` (starts or
         ends) and ``spend`` (L2's own spend moved). Nothing is recorded."""
         if self.progress is not None:
-            self.progress({"event": event, **fields, "budget": self.budget()})
+            with self._saying:
+                self.progress({"event": event, **fields, "budget": self.budget()})
 
     # ---------------------------------------------------------------- ledger
     def experiment_spend(self) -> dict[str, float]:
@@ -559,8 +575,8 @@ class Audit:
             return paths
 
         def before_epoch() -> str | None:
-            """Why the next epoch does not start. A steered audit looks at its mailbox
-            first and waits while it is paused, as before a launch."""
+            """Why the next batch of epochs does not start. A steered audit looks at its
+            mailbox first and waits while it is paused, as before a launch."""
             if self.steering is not None:
                 self.steering.hold()
             return self.epoch_stop()
@@ -573,7 +589,8 @@ class Audit:
                                   history=history, launch=launch_epoch,
                                   cost_of=self.cost_of,
                                   estimator=lambda *args, **kwargs: guess,
-                                  stop=before_epoch, scenarios=self.scenarios_dir)
+                                  stop=before_epoch, scenarios=self.scenarios_dir,
+                                  parallel=self.parallel_epochs)
                 status, reason = "ran", None
             except Exception as error:  # the record keeps the finished epochs
                 status, reason = "failed", f"{type(error).__name__}: {error}"[:3000]
@@ -800,6 +817,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                           help="also send each revision of an approved plan to you (by "
                                "default a revision holds at once, so a running audit never "
                                "waits on you after its start)")
+    parser.add_argument("--parallel-epochs", type=int, default=m1.PARALLEL_EPOCHS,
+                        metavar="N",
+                        help="epochs of an experiment run at once, each in its own subprocess "
+                             f"(default {m1.PARALLEL_EPOCHS}; 1 runs them one at a time, as "
+                             "before). More finish sooner but hit the provider's rate limit "
+                             "harder; a batch is kept within the budget left")
     parser.add_argument("--quiet", action="store_true",
                         help="show no progress (the live status panel, or lines when the "
                              "output is not a terminal) while the audit runs")
@@ -819,6 +842,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             args.brief = args.carry / "brief.md"
     elif args.brief is None and args.question is None:
         parser.error("one of --brief, --question or --continue is required")
+    if args.parallel_epochs < 1:
+        parser.error("--parallel-epochs must be at least 1")
     if args.time_limit is not None and not args.time_limit > 0:
         parser.error("--time-limit must be a positive number of seconds")
     if args.fake and args.model:
@@ -915,7 +940,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                                  "the sandbox can read: put it outside (COSMOS_STEER_DIR)")
         audit = Audit.create(brief_path, out, mock=args.mock, analysis=args.analysis_only,
                              history=args.history, sandbox=sandbox,
-                                 carry=args.carry)
+                             parallel_epochs=args.parallel_epochs, carry=args.carry)
     if steering is not None:
         mailbox, limit = steering
         audit.steering = steer_.Steering(mailbox, audit, max_budget=limit,
