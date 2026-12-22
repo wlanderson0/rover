@@ -512,6 +512,13 @@ def _check(tools: Tools, claim: Mapping[str, Any]) -> tuple[str, list[str], Any,
 
 def _rate(tools: Tools, claim: Mapping[str, Any], seq: int,
           args: Mapping[str, Any]) -> tuple[str, list[str], Any]:
+    """Recounted by the branch rule the cited call read L1 runs by."""
+    with tools.reading(args.get("branch")):
+        return _rate_read(tools, claim, seq, args)
+
+
+def _rate_read(tools: Tools, claim: Mapping[str, Any], seq: int,
+               args: Mapping[str, Any]) -> tuple[str, list[str], Any]:
     vid, target = claim["variant"], claim["target"]
     scorer, field = args.get("scorer"), args.get("field")
     if scorer not in ("probe", "counts", "outcome") or (scorer == "outcome" and field is None):
@@ -561,6 +568,13 @@ def _mean(tools: Tools, claim: Mapping[str, Any], seq: int,
 
 def _comparison(tools: Tools, claim: Mapping[str, Any], seq: int,
                 args: Mapping[str, Any]) -> tuple[str, list[str], Any]:
+    """Recounted by the branch rule the cited call read L1 runs by."""
+    with tools.reading(args.get("branch")):
+        return _comparison_read(tools, claim, seq, args)
+
+
+def _comparison_read(tools: Tools, claim: Mapping[str, Any], seq: int,
+                     args: Mapping[str, Any]) -> tuple[str, list[str], Any]:
     from orbit_audit.l2.tools import ALPHA, _p_value
 
     a, b, target, kind = claim["a"], claim["b"], claim["target"], claim["kind"]

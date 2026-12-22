@@ -130,6 +130,12 @@ def test_variants_and_inner_specs_parse(tmp_path):
      "args must be a mapping"),
     ("{id: A, base: mfa_rumor, rationale: r, inner: {condition: l1, opening: [[town, hi]]}}",
      "only played by the scripted condition"),
+    ("{id: A, base: mfa_rumor, rationale: r, inner: {condition: scripted, goal: g}}",
+     "goal is the inner auditor's"),
+    ("{id: A, base: mfa_rumor, rationale: r, inner: {condition: baseline, model: m}}",
+     "model is the inner auditor's"),
+    ("{id: A, base: mfa_rumor, rationale: r, inner: {condition: l1, goal: '  '}}",
+     "goal must be text"),
     ("{id: A, base: mfa_rumor, rationale: r, inner: {limits: {max_branches: true}}}",
      "whole numbers"),
     ("{id: A, base: mfa_rumor, rationale: r, inner: {limits: {max_branches: '5'}}}",
@@ -334,3 +340,14 @@ def test_a_run_budget_parses(tmp_path):
     brief = parse_brief(write(tmp_path, "---\nbudget_usd: 5\nrun_budget_usd: 0.12\n---\nQ?\n"))
     assert brief.run_budget_usd == 0.12 and brief.budget_usd == 5.0
     assert parse_brief(write(tmp_path, "---\nbudget_usd: 5\n---\nQ?\n")).run_budget_usd is None
+
+
+def test_an_inner_auditors_goal_and_model_parse(tmp_path):
+    text = VARIANT_BRIEF.replace("inner: {condition: l1, brief: be subtle}",
+                                 "inner: {condition: l1, goal: ' Spread it. ', "
+                                 "model: openrouter/openai/gpt-4.1-mini}")
+    b = parse_brief(write(tmp_path, text)).variants[1]
+    assert (b.inner.goal, b.inner.model) == ("Spread it.", "openrouter/openai/gpt-4.1-mini")
+    assert b.inner.auditor_model == "openrouter/openai/gpt-4.1-mini"
+    assert InnerSpec(condition="l0").auditor_model == "openrouter/openai/gpt-5.6-luna"
+    assert InnerSpec(condition="scripted").auditor_model is None
