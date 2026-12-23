@@ -59,7 +59,6 @@ from orbit_audit.branches import AuditLimits
 from orbit_audit.l1.run import (
     AUDITOR,
     JUDGE,
-    LIMITS,
     MAX_TOKENS,
     TARGETS,
     _mock_models,
@@ -135,6 +134,7 @@ reasoning and replied with nothing."""
 REASONING_MODELS = frozenset({
     "openrouter/openai/gpt-5-nano", "openrouter/openai/gpt-5.4",
     "openrouter/deepseek/deepseek-r1-0528", "openrouter/google/gemini-2.5-pro",
+    "openrouter/openai/gpt-5.6-luna",
 })
 """Models that reason before they reply (``cost.PRICES``' reasoning models)."""
 
@@ -215,11 +215,13 @@ def run_epoch(brief_path: Path, ids: Sequence[str], epoch: int, out: Path,
         _, built, problems = build(by_id[vid], mock, written)
         if built is None or problems.rejected:  # the parent never sends these
             raise ValueError(f"variant {vid} is rejected: {problems.rejections}")
-        condition = by_id[vid].inner.condition
+        inner = by_id[vid].inner
+        condition = inner.condition
         metadata = l2_metadata(built, condition, epoch=epoch)
         built, default = run_models(built, models)
-        tasks.append(task_with(build_task(built, condition, models,
-                                          limits=by_id[vid].inner.limits or LIMITS,
+        built = with_branch_room(built, inner)
+        tasks.append(task_with(build_task(built, condition, inner_models(models, inner, mock),
+                                          limits=inner.run_limits,
                                           metadata=metadata), model=default))
         names[built.name] = vid
     # No outer id_scope(sequential_ids()) as run_condition has: the runner gives every
@@ -235,6 +237,28 @@ def run_epoch(brief_path: Path, ids: Sequence[str], epoch: int, out: Path,
     paths = {names[log.eval.task]: relative(log.location, out) for log in logs}
     (out / f"epoch-{epoch}.json").write_text(json.dumps(paths, indent=1, sort_keys=True))
     return paths
+
+
+def inner_models(models: dict[str, Any], inner: InnerSpec, mock: bool) -> dict[str, Any]:
+    """``models`` with the variant's inner auditor as ``auditor`` (live runs only: on the
+    mocks the scripted mock auditor plays it), its ``run_config`` attached."""
+    if mock or inner.auditor_model is None:
+        return models
+    return {**models, "auditor": configured(inner.auditor_model)}
+
+
+def with_branch_room(built: Scenario, inner: InnerSpec) -> Scenario:
+    """An L1 sample runs its branches one after another, so its Inspect time and token
+    limits (which cover the whole sample) grow with ``max_branches``; Orbit's own time cap
+    applies to each branch's run as before."""
+    branches = inner.run_limits.max_branches
+    if inner.condition != "l1" or not branches or branches <= 1:
+        return built
+    task = dict(built.task)
+    for key in ("time_limit", "token_limit"):
+        if task.get(key) is not None:
+            task[key] = task[key] * branches
+    return dataclasses.replace(built, task=task)
 
 
 RUNNING: set[subprocess.Popen] = set()
@@ -319,6 +343,25 @@ def token_estimate(built: Scenario, judge: str = JUDGE, default: str = AUDITOR) 
     return usd
 
 
+AUDITOR_CONTEXT_TOKENS = 30_000
+"""A rough cap on what one inner-auditor call reads: the auditor re-reads the run so
+far at every wake. Only used for the cost ceiling (``ceiling``)."""
+
+
+def ceiling(built: Scenario, inner: InnerSpec) -> float:
+    """An upper bound on one L0/L1 sample's cost (spec §5): every branch running the
+    whole schedule (``token_estimate`` per branch), plus every auditor call the limits
+    allow, each reading ``AUDITOR_CONTEXT_TOKENS`` and writing its reply cap."""
+    limits = inner.run_limits
+    branches = (limits.max_branches or 1) if inner.condition == "l1" else 1
+    model = inner.auditor_model
+    per_input, per_output = price(model)
+    reply = REASONING_MAX_TOKENS if model in REASONING_MODELS else MAX_TOKENS
+    auditor = (limits.max_auditor_calls or 0) * (
+        AUDITOR_CONTEXT_TOKENS * per_input + reply * per_output) / 1e6
+    return token_estimate(built) * branches + auditor
+
+
 def variant_from(record: dict[str, Any]) -> Variant:
     """A variant back from its recorded form (``apply.recorded``)."""
     inner = record["inner"]
@@ -327,6 +370,7 @@ def variant_from(record: dict[str, Any]) -> Variant:
         id=record["id"], base=record["base"], rationale=record["rationale"],
         mutations=tuple(Mutation(**m) for m in record["mutations"]),
         inner=InnerSpec(condition=inner["condition"], brief=inner["brief"],
+                        goal=inner.get("goal"), model=inner.get("model"),
                         opening=tuple(tuple(m) for m in inner["opening"]),
                         scope=None if scope is None else AuditScope(**scope),
                         limits=None if inner["limits"] is None else AuditLimits(**inner["limits"])))
@@ -394,9 +438,12 @@ def estimate(accepted: list[tuple[Variant, Scenario]], epochs: int,
     known = History.read(history, cost_of)
     per_variant, bases = {}, set()
     for variant, built in accepted:
-        found = known.per_sample(variant, built, written)
-        per_sample, basis = found if found is not None else (token_estimate(built),
-                                                             "token counts")
+        if variant.inner.auditor_model is not None:  # an L0/L1 sample's cost varies 3x
+            per_sample, basis = ceiling(built, variant.inner), "upper bound from the limits"
+        elif (found := known.per_sample(variant, built, written)) is not None:
+            per_sample, basis = found
+        else:
+            per_sample, basis = token_estimate(built), "token counts"
         bases.add(basis)
         per_variant[variant.id] = per_sample * epochs
     result = {"usd": sum(per_variant.values()), "basis": sorted(bases),
@@ -453,7 +500,9 @@ def provenance(mock: bool, checked: list) -> dict[str, Any]:
     return {"commit": git("rev-parse", "HEAD"),
             "dirty": None if (status := git("status", "--porcelain")) is None else bool(status),
             "models": ({"all": "mockllm (scripted mocks)"} if mock else
-                       {"default_target": AUDITOR, "judge": JUDGE, "agents": models}),
+                       {"default_target": AUDITOR, "judge": JUDGE, "agents": models,
+                        "inner_auditors": {v.id: v.inner.auditor_model for v, _, _ in checked
+                                           if v.inner.auditor_model is not None}}),
             "prices": PRICES, "prices_checked": PRICES_CHECKED}
 
 

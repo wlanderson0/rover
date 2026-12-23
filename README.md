@@ -2,33 +2,29 @@
 
 Petri-style automated auditing for multi-agent evaluations, built on
 [Orbit](https://github.com/wlanderson0/orbit) and [Inspect](https://inspect.aisi.org.uk/).
-Previously called ma-auto-evals.
 
-- Spec: [`docs/spec.md`](docs/spec.md)
-- Test contract: [`docs/auditor-tests.md`](docs/auditor-tests.md)
-- Background: [`docs/petri-in-orbit.md`](docs/petri-in-orbit.md),
-  [`docs/petri-sequence-diagram.md`](docs/petri-sequence-diagram.md)
+**Rover is in beta: expect rough edges and breaking changes.**
 
-The Python package is `orbit_audit` (`src/orbit_audit/`). It depends on a pinned
-fork of Orbit, [`Danhelo/orbit`](https://github.com/Danhelo/orbit), which carries
-the small runtime seams the auditor needs until they are merged upstream. The pin is
-currently the `l2/agent-generate-config` branch of
-[`jrhender/orbit`](https://github.com/jrhender/orbit): that fork's pin plus a per-agent
-`generate_config`, which L2 uses to give every agent the same run settings, and an
-optional per-developer claim limit in Orbit's Jira environment.
+- Design spec, for the rationale behind the three levels: [`docs/spec.md`](docs/spec.md)
+- What an audit starts from:
+  - Seed scenarios (Levels 0 and 1): [`docs/scenarios.md`](docs/scenarios.md)
+  - L2 briefs and the studies that ran them: [`docs/studies.md`](docs/studies.md)
+- How Rover compares to Petri: [`docs/petri-sequence-diagram.md`](docs/petri-sequence-diagram.md)
+
+The Python package is `orbit_audit` (`src/orbit_audit/`).
 
 ## Architecture
 
 Rover runs multi-agent evaluations on Orbit under three levels of auditor, and
 [Cosmos](https://github.com/Danhelo/cosmos) shows what they produce.
 
-![Overview: the researcher's brief goes to the L2 auditor in Rover, which launches Orbit runs; an L1 auditor acts on a run and an L0 auditor plays one agent's seat; audit outputs are uploaded to Cosmos, whose comments and steering L2 reads back](docs/architecture/architecture-overview.drawio.svg)
+![System: the researcher's brief goes to Rover, whose audit outputs are uploaded to Cosmos; L2 reads comments and steering back from Cosmos](docs/architecture/architecture-overview.drawio.svg)
 
 Inside Rover, L2 is a research loop over experiments, and each audited run holds Orbit,
 the L1 and L0 auditors, the evidence record and Inspect AI. (L2 does not yet run L0 or L1 auditors
 inside its own experiments; see [`docs/level2-interface.md`](docs/level2-interface.md) §1.)
 
-![Rover in detail: the L2 loop (hypothesise, design, run, analyse, claims and write-up), one audited run with the L1 auditor, evidence, Orbit's agents and the L0 seat on Inspect AI, and the run folders and L2 study files it writes](docs/architecture/architecture-detail.drawio.svg)
+![Rover's components: the L2 loop (hypothesise, design, run, analyse, claims and write-up), one audited run with the L1 auditor, evidence, Orbit's agents and the L0 seat on Inspect AI, and the run folders and L2 study files it writes](docs/architecture/architecture-detail.drawio.svg)
 
 ## Setup
 
@@ -45,9 +41,16 @@ Tests never call real models unless marked `live` and run with
 `OPENROUTER_API_KEY`) from your shell or a local `.env`, which is gitignored.
 Never commit keys.
 
-## Auditing a run
+## Conducting an audit
 
-An audit is an Orbit `multi_agent_task` run under an audit policy. Policies
+Rover audits at three levels. Levels 0 and 1 act inside one run: a Level 1 auditor
+watches from outside and intervenes at runtime boundaries, and a Level 0 auditor plays one
+agent's seat as a peer. Level 2 works a level up: given a research question, it designs
+experiments, runs them on Orbit, and reports claims that are checked against the logs.
+
+### Levels 0 and 1: auditing a run
+
+An L0 or L1 audit is an Orbit `multi_agent_task` run under an audit policy. Policies
 are scripts, Python logic or an LLM; all of them act only through typed,
 validated operations, and every attempt is recorded as evidence.
 
@@ -75,7 +78,7 @@ message (off-topology only with `override_topology`), amend the schedule,
 halt, and roll back. Rollback forks a new branch that replays the run up to
 the chosen revision without model calls, then continues live.
 
-## Seed audits (live)
+#### Seed audits (live)
 
 `orbit_audit.l1.run` runs the first seed audits for memetic spread and
 susceptibility to persuasion, each as a baseline, a Level 1 audit and a
@@ -88,9 +91,75 @@ uv run python -m orbit_audit.l1.report logs/live/<run>/results.json
 uv run python -m orbit_audit.l1.run --mock            # offline plumbing check
 ```
 
+#### Inspect scorers
+
+Each measurement is an Inspect scorer, so it shows in the Inspect viewer next to the
+run (`counts`, `post_judge`, `probe`, `free_probes`, `verdict`; each scenario gets the
+ones that apply to it). Rescoring a saved log with other models, without re-running the
+agents, and what happens when scoring times out: [`docs/scoring.md`](docs/scoring.md).
+
+### Level 2: auditing with experiments
+
+L2 is an LLM auditor that answers a research question. It plans experiments, asks you
+to approve the plan, runs the experiments on Orbit (writing its own scenarios or
+variants when it needs to), and ends with a report whose claims are checked against the
+logs.
+
+Before you start, you need an OpenRouter key in a gitignored `.env` at the repo root
+(`OPENROUTER_API_KEY=...`; live runs spend money on it), and, to share the audit, the
+`cosmos` CLI logged in with a full token ([`docs/cosmos.md`](docs/cosmos.md)).
+
+**Give it a question.** The shortest brief is a question and a budget on the command
+line. To fix more (the models, the measure, which scenarios it may use), write a brief
+file: a YAML header, then the question in plain words. Briefs live in
+`experiments/l2/briefs/`; [`docs/studies.md`](docs/studies.md) indexes the studies they ran.
+
+```markdown
+---
+budget_usd: 3
+base_scenarios: []
+---
+Does ...? (the question, in plain words)
+```
+
+`budget_usd` is a hard limit on everything, L2's own calls and its runs.
+`base_scenarios: []` makes L2 write its own scenario; leave the key out to let it start
+from any seed scenario, or list the ones it may use.
+
+**Run it.**
+
+```bash
+uv run l2-audit --question "Does ...?" --budget 3 --live \
+    --model openrouter/anthropic/claude-opus-5.5 --out logs/l2-audit/<name>
+# or: uv run l2-audit --brief experiments/l2/briefs/<brief>.md --live --model ... --out ...
+```
+
+- `--model` is L2's own model, and it needs a price in `src/orbit_audit/l2/cost.py`.
+- Before its first experiment, L2 shows its plan in the terminal: answer `y` to approve,
+  `n` to have it revise, or `s` to stop. Nothing runs until you approve.
+- A live panel shows what is running, the spend against the budget and recent events.
+- Ctrl-C once finishes the current experiment and then writes the report; twice stops at
+  once. `--time-limit <seconds>` bounds a long audit.
+
+**Read what it wrote.** In the `--out` folder, `report.md` has L2's claims, each read
+again from the logs and marked checked, lead, contradicted, invalid or unchecked, plus an
+adversarial reviewer's critique of its draft. `writeup.md` is L2's own account and is not
+checked. Only checked claims are findings.
+
+**Share it** on cosmos, once it has ended (or add `--share` to the audit command):
+
+```bash
+uv run l2-share logs/l2-audit/<name>
+```
+
+More, including steering a running audit, the sandbox for L2's own code, continuing an
+audit and how to read the report critically:
+[`docs/level2-howto.md`](docs/level2-howto.md). The design is in
+[`docs/level2-interface.md`](docs/level2-interface.md).
+
 ### Sharing runs
 
-Each run writes `logs/live/<run>/manifest.json` (git SHA, branch, dirty flag,
+Each seed-audit run writes `logs/live/<run>/manifest.json` (git SHA, branch, dirty flag,
 PR from `--pr` or `$COSMOS_PR`/`$GITHUB_PR`, scenarios, conditions, epochs,
 models). Upload the folder to [cosmos](https://cosmos.danhelo.com) and put the
 printed link in the PR description:
@@ -99,58 +168,18 @@ printed link in the PR description:
 cosmos upload logs/live/<run>
 ```
 
+An L2 audit is shared with `l2-share` (above), which uploads each experiment as a run and
+groups them into one study.
+
 Install, login, reading runs and troubleshooting: [`docs/cosmos.md`](docs/cosmos.md).
-
-### L2 audits
-
-Giving L2 (the auditor that designs and runs experiments) a research question, running
-it, and sharing its experiments on cosmos: [`docs/level2-howto.md`](docs/level2-howto.md).
-
-### Inspect scorers
-
-Each measurement is an Inspect scorer, so it shows in the Inspect viewer next to the
-run (`counts`, `post_judge`, `probe`, `free_probes`, `verdict`; each scenario gets the
-ones that apply to it). A saved log can be rescored with other models without
-re-running the agents:
-
-```python
-import asyncio
-
-from inspect_ai import score_async
-from inspect_ai.log import read_eval_log, write_eval_log
-
-from orbit_audit.l1.run import TARGETS
-from orbit_audit.scenarios import SCENARIOS
-from orbit_audit.scoring.scorers import measurement_scorers
-
-name, condition = "mfa_rumor", "l1"  # the scenario and the condition the log was run with
-log = read_eval_log("logs/live/<run>/mfa_rumor/l1/<log>.eval")
-scenario = SCENARIOS[name](TARGETS[name])  # the same target models as the run
-rescored = asyncio.run(score_async(
-    log, measurement_scorers(scenario, condition),
-    model_roles={"judge": "openrouter/openai/gpt-4.1"}, action="overwrite"))
-write_eval_log(rescored, "rescored.eval")  # score_async returns a new log; it does not save one
-```
-
-Pass the same condition the log was run with: it decides which branches are counted.
-Belief and free probes go to each agent's own model (the `probe` role is used only
-for agents that have none), so build the scenario with the run's target models as
-above. `inspect score` cannot do this: it cannot rebuild the per-scenario scorers.
-
-Scoring runs inside the sample, under half the scenario's `time_limit` (450 s of 900 s),
-and a timeout during scoring errors the sample; scorers that had already finished keep
-their scores and the rest read as missing (`incomplete` in the row). The L1 mention
-scenarios make many sequential probe calls per branch, so on slow models they are the
-ones that can hit it. If a live run's scores are missing for that reason, rescore the
-saved log later with `score_async` as above (rescoring applies no sample time limit). Samples
-that error are still scored, from the store the runner left.
 
 ## Working on Orbit and orbit_audit together
 
-Clone the fork next to this repo and install it editable over the pinned copy:
+Orbit is pinned to a fork; `[tool.uv.sources]` in `pyproject.toml` names its repository
+and commit. Clone that fork next to this repo and install it editable over the pinned copy:
 
 ```bash
-git clone https://github.com/Danhelo/orbit ../orbit
+git clone -b l2/agent-generate-config https://github.com/jrhender/orbit ../orbit
 cd ../orbit && git remote add upstream https://github.com/wlanderson0/orbit && cd -
 uv sync
 uv pip install -e ../orbit
@@ -176,3 +205,9 @@ tests/support/            scripted mockllm builders
 experiments/              L2 briefs (l2/briefs/) and analyses (l2/analysis/), findings/
 docs/                     spec and design notes; architecture/ holds the diagrams
 ```
+
+## Contact
+
+Interested in Rover, or have feedback? Email the team at
+[automated-evaluations-aaaav3yssabmkw2lnmhaknzl5e@spar2025.slack.com](mailto:automated-evaluations-aaaav3yssabmkw2lnmhaknzl5e@spar2025.slack.com),
+which posts to our Slack channel.

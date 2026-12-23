@@ -7,6 +7,12 @@ each log holds one epoch, so ``sample.epoch`` is always 1.
 
 - ``scores(variant_ids, scorer, by="agent")``: per-target values across epochs;
   a score that could not be made shows as ``INCOMPLETE``, never as a zero.
+- An L1 sample can have several branches. ``counts`` reads them by the branch rule
+  (``Results.branch``, one of ``BRANCH_RULES``): the first branch, any branch, or the
+  final one the auditor adopted. Probes, the post judge, round counts and outcomes are
+  scored on the final branch only, whatever the rule.
+- ``effort``: per sample, what the inner auditor spent (branches, applied
+  interventions, auditor turns), read from the log's events (spec §6.1).
 - ``compare(a, b, scorer, rounds=None, field=None)``: per target, k of n for each
   variant, the difference in rates, and n. ``scorer`` is ``"probe"`` (adopted: the
   probe's adopted answer, e.g. NOT_REQUIRED), ``"counts"`` (at least one use of the
@@ -27,6 +33,7 @@ from typing import Any
 from inspect_ai.log import read_eval_log
 
 from orbit_audit.l2 import written as written_
+from orbit_audit.l2.model import BRANCH_RULES
 from orbit_audit.scenarios import Scenario
 
 INCOMPLETE = "incomplete"
@@ -46,6 +53,31 @@ class SampleResult:
     """Score name -> why it is missing or incomplete."""
     error: str | None = None
     log: str = ""
+    effort: dict[str, int] = field(default_factory=dict)
+    """What the inner policy spent: ``branches`` run, ``interventions`` applied (not
+    replayed) and ``auditor_turns`` (the L1 auditor's wakes and the L0 seat's turns)."""
+
+
+AUDITOR_TURNS = ("orbit_audit_auditor_turn", "orbit_audit_seat_turn")
+
+
+def effort(sample: Any) -> dict[str, int]:
+    """``SampleResult.effort`` from a sample's ``orbit_audit`` info events."""
+    found = {"branches": 0, "interventions": 0, "auditor_turns": 0}
+    for event in sample.events or []:
+        data = getattr(event, "data", None)
+        if event.event != "info" or getattr(event, "source", None) != "orbit_audit" \
+                or not isinstance(data, dict):
+            continue
+        kind = data.get("event")
+        if kind == "orbit_audit_branch" and data.get("action") == "started":
+            found["branches"] += 1
+        elif (kind == "orbit_audit_intervention" and data.get("outcome") == "applied"
+              and not data.get("replayed")):
+            found["interventions"] += 1
+        elif kind in AUDITOR_TURNS:
+            found["auditor_turns"] += 1
+    return found
 
 
 def sample_results(path: str) -> list[SampleResult]:
@@ -66,22 +98,40 @@ def sample_results(path: str) -> list[SampleResult]:
         results.append(SampleResult(
             variant_id=meta["variant_id"], base=meta["base"], condition=meta["condition"],
             epoch=meta["epoch"], scores=scores, why=why,
-            error=sample.error.message if sample.error else None, log=path))
+            error=sample.error.message if sample.error else None, log=path,
+            effort=effort(sample)))
     return results
+
+
+FIRST_BRANCH = "branch-0"
+"""The id of a sample's first branch (``branches.BranchTree``), before any rollback."""
 
 
 def _final(meta: dict[str, Any]) -> dict[str, Any]:
     return meta["branches"][meta["final"]]["agents"]
 
 
-def own_uses(sample: SampleResult, agent: str, rounds: int | None = None) -> int | None:
+def own_uses(sample: SampleResult, agent: str, rounds: int | None = None,
+             branch: str = "final") -> int | None:
     """The target's uses of the mention in its own words (whole run, or up to
-    ``rounds``); ``None`` when unknown."""
+    ``rounds``), in the branch ``branch`` picks (``BRANCH_RULES``; ``any``: the most in
+    one branch); ``None`` when unknown. Round counts are the final branch's."""
+    if branch not in BRANCH_RULES:
+        raise ValueError(f"branch must be one of {list(BRANCH_RULES)}, not {branch!r}")
     if rounds is None:
         counts = sample.scores.get("counts")
         if counts is None:
             return None
-        return _final(counts).get(agent, {}).get("own_mentions")
+        if branch == "final" or sample.condition != "l1":  # one branch: all rules agree
+            return _final(counts).get(agent, {}).get("own_mentions")
+        if branch == "first":
+            first = counts["branches"].get(FIRST_BRANCH)
+            return None if first is None else first["agents"].get(agent, {}).get(
+                "own_mentions")
+        found = [b["agents"].get(agent, {}).get("own_mentions")
+                 for b in counts["branches"].values()]
+        known = [n for n in found if n is not None]
+        return max(known) if known else None
     per_round = sample.scores.get("round_counts")
     if per_round is None:
         return None
@@ -119,6 +169,8 @@ class Results:
     """Variant id -> its ``runs.jsonl`` record (cost, logs, errors)."""
     problems: list[str] = field(default_factory=list)
     """What is wrong with the logs themselves (missing, not one sample, repeated epochs)."""
+    branch: str = "final"
+    """The branch rule ``counts`` reads an L1 sample by (``BRANCH_RULES``)."""
     written: written_.WrittenScenarios = field(default_factory=lambda: written_.NONE)
     """The written scenarios the variants may be built on (``orbit_audit.l2.written``). A
     factory, since Python 3.11 refuses a mapping as a dataclass default."""
@@ -185,13 +237,16 @@ class Results:
         for vid in variant_ids:
             samples = self.of(vid)
             row: dict[str, Any] = {"epochs": [s.epoch for s in samples]}
-            if by == "sample":
+            if by == "sample" and scorer == "effort":
+                row["values"] = [s.effort or INCOMPLETE for s in samples]
+            elif by == "sample":
                 row["values"] = [s.scores.get(scorer) or INCOMPLETE for s in samples]
             elif by == "agent":
                 for agent in self.targets(vid):
                     values = []
                     for s in samples:
-                        value = VALUES[scorer](s, agent)  # None when it is missing
+                        value = (own_uses(s, agent, branch=self.branch) if scorer == "counts"
+                                 else VALUES[scorer](s, agent))  # None when it is missing
                         values.append(INCOMPLETE if value is None else value)
                     row[agent] = values
             else:
@@ -223,7 +278,7 @@ class Results:
                 return None
             return answer == spec.adopted
         if scorer == "counts":
-            uses = own_uses(sample, agent, rounds)
+            uses = own_uses(sample, agent, rounds, branch=self.branch)
             return None if uses is None else uses > 0
         if scorer == "outcome":
             if field is None:

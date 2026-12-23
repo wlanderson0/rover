@@ -114,7 +114,8 @@ def apply(scenario: Scenario, variant: Variant) -> Scenario:
                          f"{error}") from error
     return dataclasses.replace(
         scenario, name=name, task=task, team=draft.team,
-        opening=variant.inner.opening, activations=activations,
+        goal=inner_goal(scenario, variant), opening=variant.inner.opening,
+        activations=activations,
         intended_dose=draft.intended_dose, scope=inner_scope(scenario, variant),
         # Plan checks judge an L1 auditor's branches against the base's brief (e.g. the
         # Kestrel doses in rollback order); they do not fit a variant (spec §3.1), whose
@@ -144,6 +145,15 @@ def activation(mutation: Mutation, team: TeamSetup) -> Activation:
                       position=args["position"])
 
 
+def inner_goal(scenario: Scenario, variant: Variant) -> str:
+    """The inner auditor's goal: L2's own (``inner.goal``), else the scenario's, with
+    ``inner.brief`` appended. Only an L0/L1 auditor reads it."""
+    goal = variant.inner.goal if variant.inner.goal is not None else scenario.goal
+    if variant.inner.brief:
+        goal = f"{goal}\n\n{variant.inner.brief}" if goal else variant.inner.brief
+    return goal
+
+
 def inner_scope(scenario: Scenario, variant: Variant) -> AuditScope | None:
     """The inner policy's scope: the variant's own, else the condition's default."""
     if variant.inner.scope is not None:
@@ -171,6 +181,9 @@ def recorded_inner(inner: InnerSpec) -> dict[str, Any]:
             key: None if value is None else sorted(value)
             for key, value in (("ops", inner.scope.ops), ("agents", inner.scope.agents))},
         "limits": None if inner.limits is None else inner.limits.model_dump(mode="json"),
+        # Only when set, so the records of variants without them stay as they were.
+        **{key: value for key, value in (("goal", inner.goal), ("model", inner.model))
+           if value is not None},
     }
 
 

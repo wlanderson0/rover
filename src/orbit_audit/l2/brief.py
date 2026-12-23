@@ -28,6 +28,7 @@ import yaml  # PyYAML
 from orbit_audit.branches import AuditLimits
 from orbit_audit.l2 import written as written_
 from orbit_audit.l2.model import (
+    AUDITOR_CONDITIONS,
     AXES,
     CONDITIONS,
     MEASURED,
@@ -48,7 +49,7 @@ BRIEF_KEYS = {"budget_usd", "run_budget_usd", "time_limit", "mode", "base_scenar
               "inner"}
 VARIANT_KEYS = {"id", "base", "mutations", "inner", "rationale"}
 MUTATION_KEYS = {"axis", "op", "args", "at"}
-INNER_KEYS = {"condition", "brief", "opening", "scope", "limits"}
+INNER_KEYS = {"condition", "brief", "goal", "model", "opening", "scope", "limits"}
 SCOPE_KEYS = {"ops", "agents"}
 VARIANT_ID = re.compile(r"[A-Za-z0-9_-]+")
 EXTENSION = "x-"
@@ -249,11 +250,21 @@ def _inner(data: Any, default: Any, where: str) -> InnerSpec:
     brief = merged.get("brief")
     if brief is not None and not isinstance(brief, str):
         raise BriefError(f"{where}: brief must be text")
+    texts = {}
+    for key in ("goal", "model"):
+        value = merged.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise BriefError(f"{where}: {key} must be text")
+        if value is not None and condition not in AUDITOR_CONDITIONS:
+            raise BriefError(f"{where}: {key} is the inner auditor's, so only for "
+                             f"{list(AUDITOR_CONDITIONS)}, not {condition!r}")
+        texts[key] = None if value is None else value.strip()
     opening = _opening([] if merged.get("opening") is None else merged["opening"], where)
     if opening and condition != "scripted":
         raise BriefError(f"{where}: an opening is only played by the scripted condition, "
                          f"not {condition!r}")
-    return InnerSpec(condition=condition, brief=brief, opening=opening,
+    return InnerSpec(condition=condition, brief=brief, goal=texts["goal"],
+                     model=texts["model"], opening=opening,
                      scope=_scope(merged.get("scope"), where),
                      limits=_limits(merged.get("limits"), where))
 

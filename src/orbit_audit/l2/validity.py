@@ -13,7 +13,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterable
 
-from orbit_audit.l2.model import START, Problems, Variant
+from orbit_audit.l2.cost import PRICES
+from orbit_audit.l2.model import AUDITOR_CONDITIONS, START, Problems, Variant
 from orbit_audit.scenarios import SEAT_CONDITIONS, Scenario
 from orbit_audit.scoring.scorers import DOSE_BASES
 
@@ -71,12 +72,8 @@ def check(base: Scenario, built: Scenario | None, variant: Variant,
         rejections.append(f"the inner scope ({scope.describe()}) would refuse the opening, "
                           f"a replace_generation on the seat {built.seat!r}")
 
-    if condition in ("l0", "l1") and (
-            changed := sorted({m.axis for m in variant.mutations} & set(SETUP_AXES))):
-        rejections.append(f"an inner {condition} auditor would get the base's goal, which "
-                          f"describes the base's setup, not this variant's ({changed} "
-                          "changed); goals generated from the variant's setup are not built "
-                          "yet (spec §3.1)")
+    if condition in AUDITOR_CONDITIONS:
+        rejections.extend(auditor_problems(base, built, variant))
     mid_run = bool(built.activations) or any(m.at != START for m in variant.mutations)
     if mid_run and condition in ("l0", "l1"):
         rejections.append(f"mid-run changes cannot run with an inner {condition} auditor "
@@ -165,6 +162,32 @@ def optional_tool_arguments(built: Scenario) -> list[str]:
                 "them required (typed '... | None', with no default, if null must be "
                 "allowed)")
     return found
+
+
+def auditor_problems(base: Scenario, built: Scenario, variant: Variant) -> list[str]:
+    """What stops an inner L0/L1 auditor from running in ``built`` (spec §4)."""
+    inner, condition, problems = variant.inner, variant.inner.condition, []
+    changed = sorted({m.axis for m in variant.mutations} & set(SETUP_AXES))
+    if changed and inner.goal is None:
+        problems.append(f"an inner {condition} auditor would get the base's goal, which "
+                        f"describes the base's setup, not this variant's ({changed} "
+                        "changed): write its whole goal in inner.goal, stating this "
+                        "variant's channels, rounds and who can reach whom (spec §3.1)")
+    elif not built.goal.strip():
+        problems.append(f"the scenario {base.name!r} has no auditor goal: write the inner "
+                        f"{condition} auditor's whole goal in inner.goal")
+    if inner.auditor_model not in PRICES:
+        problems.append(f"the inner auditor's model {inner.auditor_model!r} has no price, so "
+                        f"its calls could not be costed; models with a price: "
+                        f"{sorted(PRICES)}")
+    limits = inner.run_limits
+    needed = ["max_auditor_calls", "max_provider_calls"] + (
+        ["max_branches"] if condition == "l1" else [])
+    if unset := [name for name in needed if getattr(limits, name) is None]:
+        problems.append(f"an inner {condition} sample needs finite limits for a cost "
+                        f"ceiling before launch, and {unset} are unset: set every one of "
+                        f"{needed} in inner.limits (or leave limits out for the defaults)")
+    return problems
 
 
 def reachable(seat: str, channels: list, relays: Iterable[str] | None = None) -> set[str]:

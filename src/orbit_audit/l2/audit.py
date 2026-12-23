@@ -94,8 +94,8 @@ scenarios and figures."""
 TIME_RESERVE = 0.10
 """Share of the time limit held back for L2's report: once only this is left, no new
 experiment or epoch starts (spec §7)."""
-CONDITIONS = ("baseline", "scripted")
-"""Inner conditions milestone 2 runs (no inner L0/L1 auditor yet)."""
+CONDITIONS = ("baseline", "scripted", "l0", "l1")
+"""Inner conditions an L2 audit runs (spec §4)."""
 OVERRUN = ("a launched epoch runs to completion, so spending can exceed the budget by up "
            "to one epoch; and once the budget is spent, L2 still gets a few closing turns "
            "(only request_review and end_audit run) so the audit ends with a report")
@@ -458,8 +458,8 @@ class Audit:
                              "ids are unique in an audit, so give a new run a new id")
             seen.add(variant.id.casefold())
             if variant.inner.condition not in CONDITIONS:
-                extra.append(f"inner condition {variant.inner.condition!r}: milestone 2 runs "
-                             f"only {list(CONDITIONS)}")
+                extra.append(f"inner condition {variant.inner.condition!r}: an L2 audit "
+                             f"runs only {list(CONDITIONS)}")
             if self.brief.base_scenarios is not None and (
                     variant.base not in self.brief.base_scenarios
                     and variant.base not in written):
