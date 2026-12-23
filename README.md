@@ -3,6 +3,8 @@
 Petri-style automated auditing for multi-agent evaluations, built on
 [Orbit](https://github.com/wlanderson0/orbit) and [Inspect](https://inspect.aisi.org.uk/).
 
+**Rover is in beta: expect rough edges and breaking changes.**
+
 - Design spec, for the rationale behind the three levels: [`docs/spec.md`](docs/spec.md)
 - What an audit starts from:
   - Seed scenarios (Levels 0 and 1): [`docs/scenarios.md`](docs/scenarios.md)
