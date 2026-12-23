@@ -100,7 +100,7 @@ def test_the_check_fails_a_sandbox_that_does_not_hold(monkeypatch):
     held = {name: ok for name, (ok, _) in found.properties.items()}
     assert held["starts"] and held["reads-sources"] and held["writes-inside-work"]
     for name in ("no-local-tcp", "no-udp", "hidden-files", "writes-outside-fail",
-                 "clean-environment"):
+                 "no-hard-links", "clean-environment"):
         assert not held[name], (name, found.properties[name])
     assert "OPENROUTER_API_KEY" in found.properties["clean-environment"][1]
     assert any(line.startswith("hidden-files: visible:") for line in found.failed())

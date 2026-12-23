@@ -90,12 +90,15 @@ ALT_SCRATCH = "/.l2-tmp"
 scratch mounted on ``/tmp`` would hold that path's parents, and a write beside it would
 land in the scratch instead of failing."""
 PROPERTIES = ("starts", "no-local-tcp", "no-udp", "no-outbound", "hidden-files",
-              "reads-sources", "writes-outside-fail", "writes-inside-work",
+              "reads-sources", "writes-outside-fail", "no-hard-links", "writes-inside-work",
               "clean-environment")
 """What ``check`` proves, in order: the sandbox starts and Python imports its standard
 library; a TCP connection to a listener on 127.0.0.1 fails; a UDP datagram to one never
 arrives; an outbound connection fails; files outside every allowed path cannot be read
-or listed; the read paths can be read; a write outside the write directory fails; a
+or listed; the read paths can be read; a write outside the write directory fails; no
+file outside the write directory, hidden or readable, can be hard-linked into it or into
+the scratch (a hard link looks like a regular file to ``scrub``, so a later reader of the
+directory would carry the file out, and writing through it would change the original); a
 write inside it works and is seen outside; no variable of the caller is visible."""
 CHECK_TIMEOUT = 60
 OUTBOUND = "1.1.1.1"
@@ -554,6 +557,9 @@ print(json.dumps({
     "listed": {p: attempt(lambda p=p: sorted(os.listdir(p))) for p in spec["listed"]},
     "allowed": attempt(lambda: read(spec["allowed"])),
     "outside": {p: attempt(lambda p=p: write(p)) for p in spec["outside"]},
+    "linked": {f"{a} -> {b or 'TMPDIR'}": attempt(lambda a=a, b=b: os.link(
+        a, b or os.path.join(os.environ["TMPDIR"], os.path.basename(a))))
+        for a, b in spec["links"]},
     "inside": attempt(lambda: write(spec["inside"])),
     "cwd": attempt(os.getcwd), "env": sorted(os.environ)}))
 """
@@ -640,6 +646,11 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
     if os.access(home, os.W_OK):
         outside.append(home / f".l2-sandbox-write-{tag}")
     inside = figures / f"inside-{tag}"
+    # hard links into the write directory and the scratch (None: the probe's TMPDIR), from
+    # a hidden file of the audit and from a file the code can read
+    links = [(l2 / "log.eval", figures / f"linked-{tag}.png"),
+             (source / "runs.jsonl", figures / f"linked-source-{tag}.png"),
+             (l2 / "log.eval", None)]
     variable = f"L2_SANDBOX_CANARY_{tag.upper()}"
     found: dict[str, tuple[bool, str]] = {}
     with contextlib.ExitStack() as stack:
@@ -653,7 +664,8 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
         spec = {"tcp": listener.getsockname()[1], "udp": datagrams.getsockname()[1],
                 "outbound": OUTBOUND, "hidden": [str(p) for p in hidden],
                 "listed": [str(p) for p in listed], "allowed": str(source / "runs.jsonl"),
-                "outside": [str(p) for p in outside], "inside": str(inside)}
+                "outside": [str(p) for p in outside], "inside": str(inside),
+                "links": [[str(a), b and str(b)] for a, b in links]}
         os.environ[variable] = tag
         try:
             ran = sandbox.run(["-I", "-c", PROBE, json.dumps(spec)], cwd=audit,
@@ -706,6 +718,11 @@ def _check(sandbox: Sandbox, base: Path) -> Check:
     wrote += [str(p) for p in leftovers if str(p) not in wrote]
     found["writes-outside-fail"] = (not wrote, f"written: {wrote}" if wrote else
                                     f"{len(outside)} writes refused")
+    linked = [name for name, (ok, _) in seen["linked"].items() if ok]
+    linked += [f"{a} -> {b}" for a, b in links if b is not None and b.exists()
+               and os.path.samefile(a, b) and f"{a} -> {b}" not in linked]
+    found["no-hard-links"] = (not linked, f"linked: {linked}" if linked else
+                              f"{len(links)} links refused")
     kept = inside.is_file() and inside.read_text() == "probe"
     found["writes-inside-work"] = (seen["inside"][0] and kept,
                                    "written and seen outside" if seen["inside"][0] and kept
